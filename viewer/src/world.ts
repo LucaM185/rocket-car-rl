@@ -23,6 +23,7 @@ export interface WorldVisuals {
   goalGroup: THREE.Group;
   surfaceMeshes: THREE.Object3D[];
   setGoalPosition: (x: number, y: number, z: number) => void;
+  setEnclosureTransparent: (transparent: boolean) => void;
   update: (time: number) => void;
   dispose: () => void;
 }
@@ -40,6 +41,7 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
   const surfaceMeshes: THREE.Object3D[] = [];
+  const enclosureItems: Array<{ mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial; defaultCastShadow: boolean }> = [];
 
   const slabTex = createSlateSlabTextures();
   const trackTex = createCurvedTrackTextures();
@@ -235,6 +237,9 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     const [hx, hy, hz] = box.half;
     const isFlatSlab = hy < Math.min(hx, hz) * 0.45 && Math.min(hx, hz) >= 3.0;
     const isCeilingSlab = isFlatSlab && box.center[1] > 3.5;
+    // Outer corridor side walls (long along Z, tall, thin in X) or tall overhead ceilings (y > 4.5m)
+    const isCorridorSideWall = hz >= 20.0 && hy >= 2.5 && hx <= 1.5;
+    const isEnclosure = isCorridorSideWall || (isCeilingSlab && box.center[1] > 4.5 && hz >= 10.0);
 
     const bGroup = new THREE.Group();
     bGroup.applyMatrix4(rowMajorRot3ToMatrix4(box.rot, box.center));
@@ -268,9 +273,13 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     disposables.push(geo);
     const mesh = new THREE.Mesh(geo, slabMat);
     mesh.receiveShadow = true;
-    mesh.castShadow = isCeilingSlab || !isFlatSlab;
+    const defaultCastShadow = isCeilingSlab || !isFlatSlab;
+    mesh.castShadow = defaultCastShadow;
     bGroup.add(mesh);
-    if (isFlatSlab) {
+    if (isEnclosure) {
+      enclosureItems.push({ mesh, mat: slabMat, defaultCastShadow });
+    }
+    if (isFlatSlab && !isEnclosure) {
       surfaceMeshes.push(mesh);
     }
 
@@ -632,6 +641,16 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     goalGroup.position.set(x, y, z);
   };
 
+  const setEnclosureTransparent = (transparent: boolean) => {
+    for (const item of enclosureItems) {
+      item.mat.transparent = transparent;
+      item.mat.opacity = transparent ? 0.08 : 1.0;
+      item.mat.depthWrite = !transparent;
+      item.mat.needsUpdate = true;
+      item.mesh.castShadow = transparent ? false : item.defaultCastShadow;
+    }
+  };
+
   const update = (time: number) => {
     const pulse = 1 + Math.sin(time * 2.8) * 0.08;
     const pulseSlow = 1 + Math.sin(time * 1.9 + 1.0) * 0.12;
@@ -647,5 +666,5 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     for (const d of disposables) d.dispose();
   };
 
-  return { group, goalGroup, surfaceMeshes, setGoalPosition, update, dispose };
+  return { group, goalGroup, surfaceMeshes, setGoalPosition, setEnclosureTransparent, update, dispose };
 }

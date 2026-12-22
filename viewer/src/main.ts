@@ -77,6 +77,7 @@ class RocketCarViewer {
   private elTrainUiBtn!: HTMLButtonElement;
   private cameraFramedLevel: string | null = null;
   private movePoleMode = false;
+  private glassWalls = true;
   private liveGoal: [number, number, number] = [0, 0.72, 18];
   private liveBounds: [number, number, number, number, number, number] = [-250, 250, -10, 40, -250, 250];
   private liveNumCars = 1;
@@ -284,6 +285,7 @@ class RocketCarViewer {
             <button id="move-pole-btn">Move Pole</button>
             <button id="rand-pole-btn">Random Pole</button>
             <button id="reset-car-btn" title="Reset car(s) to start (R)">Reset Car</button>
+            <button id="glass-walls-btn" class="active" title="Toggle transparent ceiling & outer side walls">Glass Walls</button>
             <button id="train-ui-btn" title="Open dedicated Training Studio in a new tab">Train UI ↗</button>
             <button id="runs-ui-btn" title="Open Runs & Gemma Explorer in a new tab">Runs ↗</button>
             <button id="png-btn">PNG</button>
@@ -421,6 +423,12 @@ class RocketCarViewer {
         this.manualFlight.sendReset();
       }
     });
+    const glassBtn = this.hudRoot.querySelector<HTMLButtonElement>("#glass-walls-btn")!;
+    glassBtn.addEventListener("click", () => {
+      this.glassWalls = !this.glassWalls;
+      glassBtn.classList.toggle("active", this.glassWalls);
+      this.worldVisuals?.setEnclosureTransparent(this.glassWalls);
+    });
     this.elTrainUiBtn.addEventListener("click", () => {
       window.open("./train.html", "_blank", "noopener");
     });
@@ -536,6 +544,7 @@ class RocketCarViewer {
     }
 
     this.worldVisuals = buildWorldVisuals(pkt.world);
+    this.worldVisuals.setEnclosureTransparent(this.glassWalls);
     this.scene.add(this.worldVisuals.group);
     this.liveGoal = [...pkt.world.goal] as [number, number, number];
     this.liveNumCars = Math.max(1, pkt.num_cars || 1);
@@ -590,6 +599,9 @@ class RocketCarViewer {
       if (pkt.level === "level10_gauntlet") {
         this.camera.position.set(cx - spanZ * 0.42, cy + spanZ * 0.34, cz - spanZ * 0.36);
         this.controls.target.set(cx, cy + 1.0, cz);
+      } else if (pkt.level === "level11_vision_holes") {
+        this.camera.position.set(-28, 22, -16);
+        this.controls.target.set(0, 4.0, 52);
       } else {
         this.camera.position.set(-34, 26, -34);
         this.controls.target.set(0, 2.5, 2);
@@ -695,6 +707,7 @@ class RocketCarViewer {
 
     const h = replay.header;
     this.worldVisuals = buildWorldVisuals(h.world);
+    this.worldVisuals.setEnclosureTransparent(this.glassWalls);
     this.scene.add(this.worldVisuals.group);
 
     this.carStates = Array.from({ length: Math.max(1, h.num_cars) }, () => createEmptyCarState());
