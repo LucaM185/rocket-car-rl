@@ -76,6 +76,7 @@ class RocketCarViewer {
   private manualFlightMode = false;
   private manualFlight: ManualFlightClient;
   private elTrainUiBtn!: HTMLButtonElement;
+  private cameraFramedLevel: string | null = null;
   private movePoleMode = false;
   private liveGoal: [number, number, number] = [0, 0.72, 18];
   private liveBounds: [number, number, number, number, number, number] = [-250, 250, -10, 40, -250, 250];
@@ -163,13 +164,25 @@ class RocketCarViewer {
     rimDir.position.set(-18, 10, 48);
     this.scene.add(rimDir);
 
-    // Camera + OrbitControls
-    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 450);
+    // Camera + OrbitControls (zoom-to-cursor + snappy damping + screen-space pan so it never swings dumbly around origin)
+    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 800);
     this.camera.position.set(-22, 16, -24);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.07;
+    this.controls.dampingFactor = 0.14;
+    this.controls.screenSpacePanning = true;
+    this.controls.zoomToCursor = true;
+    this.controls.minDistance = 2.0;
+    this.controls.maxDistance = 420.0;
     this.controls.target.set(0, 1.0, 14);
+    // Never fight the user: dragging immediately yields follow/cinematic back to free orbit!
+    this.controls.addEventListener("start", () => {
+      if (this.cameraMode !== "orbit") {
+        this.cameraMode = "orbit";
+        this.hudRoot.querySelectorAll("#cam-group button").forEach((b) => b.classList.remove("active"));
+        this.hudRoot.querySelector('#cam-group button[data-cam="orbit"]')?.classList.add("active");
+      }
+    });
     this.controls.update();
 
     // Post-processing: high-threshold UnrealBloomPass + SMAA + OutputPass
@@ -559,11 +572,36 @@ class RocketCarViewer {
       this.renderer.domElement.style.cursor = "crosshair";
     }
 
-    // Frame the full live platform and all 3 multi-height floating islands cleanly
-    this.cameraMode = "orbit";
-    this.camera.position.set(-34, 26, -34);
-    this.controls.target.set(0, 2.5, 2);
-    this.controls.update();
+    // Only re-frame the camera when switching to a genuinely NEW level (never yank on reconnects/checkpoints/train broadcasts!)
+    if (this.cameraFramedLevel !== pkt.level) {
+      this.cameraFramedLevel = pkt.level;
+      this.cameraMode = "orbit";
+      let cx = 0, cy = 2.0, cz = 12.0;
+      let spanZ = 60.0;
+      if (pkt.world.boxes && pkt.world.boxes.length > 0) {
+        let zLo = Infinity, zHi = -Infinity, yLo = Infinity, yHi = -Infinity, xLo = Infinity, xHi = -Infinity;
+        for (const b of pkt.world.boxes) {
+          zLo = Math.min(zLo, b.center[2] - b.half[2]);
+          zHi = Math.max(zHi, b.center[2] + b.half[2]);
+          yLo = Math.min(yLo, b.center[1] - b.half[1]);
+          yHi = Math.max(yHi, b.center[1] + b.half[1]);
+          xLo = Math.min(xLo, b.center[0] - b.half[0]);
+          xHi = Math.max(xHi, b.center[0] + b.half[0]);
+        }
+        cx = 0.5 * (xLo + xHi);
+        cy = 0.5 * (yLo + yHi);
+        cz = 0.5 * (zLo + zHi);
+        spanZ = Math.max(30.0, zHi - zLo);
+      }
+      if (pkt.level === "level10_gauntlet") {
+        this.camera.position.set(cx - spanZ * 0.42, cy + spanZ * 0.34, cz - spanZ * 0.36);
+        this.controls.target.set(cx, cy + 1.0, cz);
+      } else {
+        this.camera.position.set(-34, 26, -34);
+        this.controls.target.set(0, 2.5, 2);
+      }
+      this.controls.update();
+    }
     this.updateFlightUI();
   }
 

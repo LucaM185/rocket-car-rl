@@ -25,6 +25,7 @@ def main() -> None:
     p.add_argument("--run-dir", type=str, default=None)
     p.add_argument("--eval-interval", type=int, default=8)
     p.add_argument("--replay-interval", type=int, default=16)
+    p.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to resume weights & obs_norm from")
     args = p.parse_args()
 
     run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / f"{args.level}_seed{args.seed}"
@@ -43,7 +44,8 @@ def main() -> None:
         eval_interval=args.eval_interval,
         replay_interval=args.replay_interval,
     )
-    summary = train_ppo(cfg, run_dir=run_dir, verbose=True, record_replays=not args.no_replays)
+    resume_path = Path(args.resume) if args.resume else None
+    summary = train_ppo(cfg, run_dir=run_dir, verbose=True, record_replays=not args.no_replays, resume_from=resume_path)
     print(f"\nFinished: best_eval_sr={summary['best_eval_sr']*100:.1f}% | report={run_dir.resolve() / 'report.html'}")
 
 

@@ -452,6 +452,7 @@ def train_ppo(
     on_update: Any = None,
     live_weights: dict[str, float] | None = None,
     recovery_spawns: bool | None = None,
+    resume_from: Path | None = None,
 ) -> dict[str, Any]:
     """Run PPO training and return full history + final eval summary."""
     configure_threads(ThreadConfig(numba_threads=cfg.numba_threads, torch_threads=cfg.torch_threads))
@@ -486,6 +487,12 @@ def train_ppo(
     model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=cfg.use_vision, use_peri=cfg.use_peri).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     obs_norm = RunningObsNorm(OBS_DIM)
+    if resume_from is not None and resume_from.exists():
+        res_model, res_norm, _res_cfg, _res_meta = load_checkpoint(resume_from, device)
+        model.load_state_dict(res_model.state_dict())
+        obs_norm = res_norm
+        if verbose:
+            print(f"[PPO] Resumed weights & obs_norm from {resume_from}")
 
     T = cfg.rollout_steps
     N = cfg.num_cars
