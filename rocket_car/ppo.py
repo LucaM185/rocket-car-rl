@@ -604,8 +604,8 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        # Domain-randomize procedural wall holes every 6 updates (~13s of flight per layout)
-        if cfg.level == "level11_vision_holes" and upd > 1 and (upd - 1) % 6 == 0:
+        # Domain-randomize procedural wall holes every 3 updates (2x more layouts for zero-shot generalization)
+        if cfg.level == "level11_vision_holes" and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs
