@@ -158,7 +158,11 @@ def test_forward_lidar_grid_and_cnn_vision_encoder():
     assert feat.shape == (2, VISION_FEAT_DIM)
     assert torch.all(torch.isfinite(feat))
 
-    net = ActorCritic(OBS_DIM, ACT_DIM, hidden=256, use_vision=True)
+    net = ActorCritic(OBS_DIM, ACT_DIM, hidden=256, use_vision=True, use_peri=True)
     obs = torch.randn(2, OBS_DIM)
-    act, lp, val = net.act(obs, torch.from_numpy(lidar))
+    peri = env.sim.peri_lidar
+    assert peri.shape == (2, 48 * 12)
+    assert env.sim.peri_lidar_t.data_ptr() == env.sim.peri_lidar.ctypes.data
+    assert np.all((peri >= 0.0) & (peri <= 1.0))
+    act, lp, val = net.act(obs, torch.from_numpy(lidar), peri=torch.from_numpy(peri))
     assert act.shape == (2, ACT_DIM) and lp.shape == (2,) and val.shape == (2,)

@@ -15,8 +15,12 @@ NUM_THRUSTERS: int = 6
 NUM_HULL_POINTS: int = 10
 NUM_OBS_RAYS: int = 16
 LIDAR_GRID: int = 16
-LIDAR_DIM: int = LIDAR_GRID * LIDAR_GRID  # 256 forward high-res laser rays
-VISION_FEAT_DIM: int = 16                 # compact CNN features fed into policy MLP
+LIDAR_DIM: int = LIDAR_GRID * LIDAR_GRID  # 256 forward high-res fovea laser rays
+VISION_FEAT_DIM: int = 16                 # compact fovea CNN features fed into policy MLP
+PERI_AZ: int = 48                         # 360 deg / 48 = 7.5 deg step (~1/3 fovea's 2.67 deg)
+PERI_EL: int = 12                         # [-40, +48] deg = 8.0 deg step (exact 1/3 fovea!)
+PERI_DIM: int = PERI_AZ * PERI_EL         # 576 360-degree peripheral laser rays
+PERI_FEAT_DIM: int = 16                   # compact 360-deg peripheral CNN features
 NUM_COLLISION_SENSORS: int = 7
 COLLISION_SENSOR_NAMES: tuple[str, ...] = (
     "front",
@@ -200,6 +204,32 @@ def _default_lidar_ray_dirs(
     return dirs
 
 
+def _default_peri_ray_dirs(
+    az_bins: int = PERI_AZ,
+    el_bins: int = PERI_EL,
+    el_min_deg: float = -40.0,
+    el_max_deg: float = 48.0,
+) -> np.ndarray:
+    """360-degree peripheral laser grid at ~1/3 fovea angular resolution (48x12 = 576 rays).
+
+    Azimuth spans full [-pi, +pi) wrapping seamlessly around the car (row 0 = top elevation).
+    Elevation spans [-40 deg, +48 deg] covering floor, walls, curves, and overhead ceilings.
+    """
+    azimuths = np.linspace(math.pi, -math.pi, az_bins, endpoint=False, dtype=np.float32)
+    elevs = np.linspace(math.radians(el_max_deg), math.radians(el_min_deg), el_bins, dtype=np.float32)
+    dirs = np.empty((el_bins * az_bins, 3), dtype=np.float32)
+    idx = 0
+    for el in elevs:
+        ce = math.cos(float(el))
+        se = math.sin(float(el))
+        for az in azimuths:
+            dirs[idx, 0] = ce * math.sin(float(az))
+            dirs[idx, 1] = se
+            dirs[idx, 2] = ce * math.cos(float(az))
+            idx += 1
+    return dirs
+
+
 @dataclass
 class SimConfig:
     """Configuration for the vectorized rocket car physics simulation."""
@@ -241,7 +271,8 @@ class SimConfig:
 
     # Observation rays & normalization
     obs_ray_max_dist: float = 40.0
-    lidar_max_dist: float = 120.0   # 3x standard ray range
+    lidar_max_dist: float = 120.0   # 3x standard ray range (fovea)
+    peri_max_dist: float = 40.0     # standard range (360-deg peripheral)
     lidar_fov_deg: float = 40.0     # +/-20 deg around forward
     lidar_pitch_deg: float = 10.0   # pitched up 10 deg
     fall_y_threshold: float = -15.0
@@ -261,6 +292,7 @@ class SimConfig:
     thruster_force: np.ndarray = field(default_factory=_default_thruster_force)
     obs_ray_dirs: np.ndarray = field(default_factory=_default_obs_ray_dirs)
     lidar_ray_dirs: np.ndarray = field(default_factory=_default_lidar_ray_dirs)
+    peri_ray_dirs: np.ndarray = field(default_factory=_default_peri_ray_dirs)
 
     @property
     def substeps(self) -> int:

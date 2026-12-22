@@ -140,7 +140,8 @@ async def run_server(
                     with torch.no_grad():
                         norm_o = obs_norm.normalize(sim.obs)
                         l_t = torch.from_numpy(sim.lidar) if model.use_vision else None
-                        act_t, _, _ = model.act(torch.from_numpy(norm_o), l_t, deterministic=True)
+                        p_t = torch.from_numpy(sim.peri_lidar) if model.use_peri else None
+                        act_t, _, _ = model.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
                         action[0, :] = act_t.numpy()[0]
 
                 sim.step(action)
@@ -166,6 +167,7 @@ async def run_server(
                     "suction_normal": sim.suction_normal[0].tolist(),
                     "rays": sim.obs[0, 27:43].tolist(),
                     "lidar": [round(float(x), 2) for x in sim.lidar[0]],
+                    "peri_lidar": [round(float(x), 2) for x in sim.peri_lidar[0]],
                     "action": sim.prev_action[0].tolist(),
                     "goal": sim.car_goals[0].tolist(),
                     "reward": float(sim.rew[0]),

@@ -43,18 +43,18 @@ export const VIEWER_CONFIG = {
       { pos: [0.20, -0.02, -2.15], exhaustDir: [0.0, 0.0, -1.0], group: 0, radius: 0.78, length: 1.65, exterior: true },
       { pos: [0.56, -0.02, -2.14], exhaustDir: [0.0, 0.0, -1.0], group: 0, radius: 0.72, length: 1.45, exterior: true },
       // 2 front (group 1: retro, exhaust +Z)
-      { pos: [-0.46, -0.08, 2.10], exhaustDir: [0.0, 0.0, 1.0], group: 1, radius: 0.48, length: 0.75, exterior: true },
-      { pos: [0.46, -0.08, 2.10], exhaustDir: [0.0, 0.0, 1.0], group: 1, radius: 0.48, length: 0.75, exterior: true },
+      { pos: [-0.46, -0.08, 2.10], exhaustDir: [0.0, 0.0, 1.0], group: 1, radius: 0.56, length: 1.05, exterior: true },
+      { pos: [0.46, -0.08, 2.10], exhaustDir: [0.0, 0.0, 1.0], group: 1, radius: 0.56, length: 1.05, exterior: true },
       // 4 lateral (FL, RL push -X / exhaust +X; FR, RR push +X / exhaust -X) — positioned clear of wheel arches
-      { pos: [0.96, 0.02, 1.78], exhaustDir: [1.0, 0.0, 0.0], group: 2, radius: 0.46, length: 0.80, exterior: true },  // FL
-      { pos: [0.96, 0.02, -1.78], exhaustDir: [1.0, 0.0, 0.0], group: 2, radius: 0.46, length: 0.80, exterior: true }, // RL
-      { pos: [-0.96, 0.02, 1.78], exhaustDir: [-1.0, 0.0, 0.0], group: 3, radius: 0.46, length: 0.80, exterior: true }, // FR
-      { pos: [-0.96, 0.02, -1.78], exhaustDir: [-1.0, 0.0, 0.0], group: 3, radius: 0.46, length: 0.80, exterior: true }, // RR
+      { pos: [0.96, 0.02, 1.78], exhaustDir: [1.0, 0.0, 0.0], group: 2, radius: 0.62, length: 1.35, exterior: true },  // FL
+      { pos: [0.96, 0.02, -1.78], exhaustDir: [1.0, 0.0, 0.0], group: 2, radius: 0.62, length: 1.35, exterior: true }, // RL
+      { pos: [-0.96, 0.02, 1.78], exhaustDir: [-1.0, 0.0, 0.0], group: 3, radius: 0.62, length: 1.35, exterior: true }, // FR
+      { pos: [-0.96, 0.02, -1.78], exhaustDir: [-1.0, 0.0, 0.0], group: 3, radius: 0.62, length: 1.35, exterior: true }, // RR
       // 4 bottom (groups 4 front pair & 5 rear pair: vertical lift/pitch, exhaust -Y, none on roof)
-      { pos: [0.68, -0.35, 1.35], exhaustDir: [0.0, -1.0, 0.0], group: 4, radius: 0.52, length: 0.90, exterior: true },
-      { pos: [-0.68, -0.35, 1.35], exhaustDir: [0.0, -1.0, 0.0], group: 4, radius: 0.52, length: 0.90, exterior: true },
-      { pos: [0.68, -0.35, -1.35], exhaustDir: [0.0, -1.0, 0.0], group: 5, radius: 0.52, length: 0.90, exterior: true },
-      { pos: [-0.68, -0.35, -1.35], exhaustDir: [0.0, -1.0, 0.0], group: 5, radius: 0.52, length: 0.90, exterior: true },
+      { pos: [0.68, -0.35, 1.35], exhaustDir: [0.0, -1.0, 0.0], group: 4, radius: 0.62, length: 1.25, exterior: true },
+      { pos: [-0.68, -0.35, 1.35], exhaustDir: [0.0, -1.0, 0.0], group: 4, radius: 0.62, length: 1.25, exterior: true },
+      { pos: [0.68, -0.35, -1.35], exhaustDir: [0.0, -1.0, 0.0], group: 5, radius: 0.62, length: 1.25, exterior: true },
+      { pos: [-0.68, -0.35, -1.35], exhaustDir: [0.0, -1.0, 0.0], group: 5, radius: 0.62, length: 1.25, exterior: true },
     ] as ReadonlyArray<{
       pos: [number, number, number];
       exhaustDir: [number, number, number];

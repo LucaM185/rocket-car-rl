@@ -234,7 +234,22 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
       const b = Math.round(36 + hit * 219);
       cells += `<i style="background:rgb(${r},${g},${b})"></i>`;
     }
-    return `<div class="tel-section"><label>Forward Lidar 16×16 (40° +10°↑ 120m)</label><div class="lidar-grid">${cells}</div></div>`;
+    return `<div class="tel-section"><label>Fovea Lidar 16×16 (40° +10°↑ 120m)</label><div class="lidar-grid">${cells}</div></div>`;
+  })();
+
+  const periHtml = (() => {
+    const p = dbg?.peri_lidar;
+    if (!p || p.length < 576) return "";
+    let cells = "";
+    for (let i = 0; i < 576; i++) {
+      const d = Math.max(0, Math.min(1, p[i]));
+      const hit = 1 - d;
+      const r = Math.round(12 + hit * hit * 185);
+      const g = Math.round(20 + hit * 195);
+      const b = Math.round(34 + hit * 220);
+      cells += `<i style="background:rgb(${r},${g},${b})"></i>`;
+    }
+    return `<div class="tel-section"><label>Peripheral 360° 48×12 (~1/3 res, 40m)</label><div class="peri-grid">${cells}</div></div>`;
   })();
 
   return `
@@ -247,6 +262,7 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
     <div class="tel-section"><label>Wheel Contact</label><div class="wc-row">${wcDots}</div></div>
     <div class="tel-section"><label>Hull Collision (excl. wheels)</label><div class="wc-row hc-row">${hcDots}</div></div>
     ${lidarHtml}
+    ${periHtml}
     <div class="tel-section"><label>Thrusters</label>${thrBars}</div>
     <div class="tel-section"><label>Action [9]</label><code class="act-code">${actStr}</code></div>
     <div class="tel-section"><label>Reward Terms</label>${termsHtml}</div>

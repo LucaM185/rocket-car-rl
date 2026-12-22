@@ -15,7 +15,20 @@ import torch
 import torch.nn as nn
 from torch.distributions import Normal
 
-from .config import ACT_DIM, LIDAR_DIM, LIDAR_GRID, OBS_DIM, VISION_FEAT_DIM, ThreadConfig, configure_threads
+from .config import (
+    ACT_DIM,
+    LIDAR_DIM,
+    LIDAR_GRID,
+    OBS_DIM,
+    PERI_AZ,
+    PERI_DIM,
+    PERI_EL,
+    PERI_FEAT_DIM,
+    VISION_FEAT_DIM,
+    ThreadConfig,
+    configure_threads,
+)
+import torch.nn.functional as F
 from .levels import LevelEnv
 from .replay import ReplayRecorder
 
@@ -102,8 +115,40 @@ class VisionEncoder(nn.Module):
         return self.net(x)
 
 
+class PeriVisionEncoder(nn.Module):
+    """Circular-padded 2D CNN encoding 360-deg peripheral lidar (48x12) into 16 compact features."""
+
+    def __init__(self, feat_dim: int = PERI_FEAT_DIM) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 8, kernel_size=3, stride=2, padding=0)
+        self.conv2 = nn.Conv2d(8, 16, kernel_size=3, stride=2, padding=0)
+        self.pool = nn.AdaptiveAvgPool2d((2, 4))
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(16 * 2 * 4, feat_dim),
+            nn.Tanh(),
+        )
+        for m in (self.conv1, self.conv2):
+            nn.init.orthogonal_(m.weight, gain=1.41421356)
+            nn.init.zeros_(m.bias)
+        nn.init.orthogonal_(self.head[1].weight, gain=0.5)
+        nn.init.zeros_(self.head[1].bias)
+
+    def forward(self, peri: torch.Tensor) -> torch.Tensor:
+        x = peri.view(-1, 1, PERI_EL, PERI_AZ)
+        # Circular horizontal wrap (360-deg azimuth) + zero vertical padding
+        x = F.pad(x, (1, 1, 0, 0), mode="circular")
+        x = F.pad(x, (0, 0, 1, 1), mode="constant", value=1.0)
+        x = F.relu(self.conv1(x))
+        x = F.pad(x, (1, 1, 0, 0), mode="circular")
+        x = F.pad(x, (0, 0, 1, 1), mode="constant", value=1.0)
+        x = F.relu(self.conv2(x))
+        x = self.pool(x)
+        return self.head(x)
+
+
 class ActorCritic(nn.Module):
-    """Separate 2x256 tanh MLPs for actor and critic, fed by state + compact CNN vision features."""
+    """Separate 2x256 tanh MLPs fed by state + fovea CNN (16) + 360-deg peripheral CNN (16)."""
 
     def __init__(
         self,
@@ -112,12 +157,17 @@ class ActorCritic(nn.Module):
         hidden: int = 256,
         use_vision: bool = True,
         vision_dim: int = VISION_FEAT_DIM,
+        use_peri: bool = True,
+        peri_dim: int = PERI_FEAT_DIM,
     ) -> None:
         super().__init__()
         self.use_vision = bool(use_vision)
+        self.use_peri = bool(use_peri)
         self.vision_dim = int(vision_dim) if self.use_vision else 0
+        self.peri_dim = int(peri_dim) if self.use_peri else 0
         self.vision = VisionEncoder(vision_dim) if self.use_vision else None
-        in_dim = obs_dim + self.vision_dim
+        self.peri = PeriVisionEncoder(peri_dim) if self.use_peri else None
+        in_dim = obs_dim + self.vision_dim + self.peri_dim
 
         self.actor = nn.Sequential(
             nn.Linear(in_dim, hidden),
@@ -142,20 +192,36 @@ class ActorCritic(nn.Module):
             _ortho_init(m, gain=1.41421356)
         _ortho_init(self.critic[-1], gain=1.0)
 
-    def _fuse(self, obs: torch.Tensor, lidar: torch.Tensor | None = None) -> torch.Tensor:
+    def _fuse(
+        self,
+        obs: torch.Tensor,
+        lidar: torch.Tensor | None = None,
+        peri: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        parts = [obs]
         if self.use_vision and self.vision is not None:
             if lidar is None:
-                feat = torch.zeros(obs.shape[0], self.vision_dim, device=obs.device, dtype=obs.dtype)
+                parts.append(torch.zeros(obs.shape[0], self.vision_dim, device=obs.device, dtype=obs.dtype))
             else:
-                feat = self.vision(lidar)
-            return torch.cat([obs, feat], dim=-1)
-        return obs
+                parts.append(self.vision(lidar))
+        if self.use_peri and self.peri is not None:
+            if peri is None:
+                parts.append(torch.zeros(obs.shape[0], self.peri_dim, device=obs.device, dtype=obs.dtype))
+            else:
+                parts.append(self.peri(peri))
+        return torch.cat(parts, dim=-1) if len(parts) > 1 else obs
 
-    def value(self, obs: torch.Tensor, lidar: torch.Tensor | None = None) -> torch.Tensor:
-        return self.critic(self._fuse(obs, lidar)).squeeze(-1)
+    def value(self, obs: torch.Tensor, lidar: torch.Tensor | None = None, peri: torch.Tensor | None = None) -> torch.Tensor:
+        return self.critic(self._fuse(obs, lidar, peri)).squeeze(-1)
 
-    def act(self, obs: torch.Tensor, lidar: torch.Tensor | None = None, deterministic: bool = False):
-        x = self._fuse(obs, lidar)
+    def act(
+        self,
+        obs: torch.Tensor,
+        lidar: torch.Tensor | None = None,
+        deterministic: bool = False,
+        peri: torch.Tensor | None = None,
+    ):
+        x = self._fuse(obs, lidar, peri)
         mean = self.actor(x)
         std = torch.exp(self.log_std.clamp(-4.0, 1.0))
         if deterministic:
@@ -166,8 +232,14 @@ class ActorCritic(nn.Module):
         val = self.critic(x).squeeze(-1)
         return raw_act, logp, val
 
-    def evaluate_actions(self, obs: torch.Tensor, raw_act: torch.Tensor, lidar: torch.Tensor | None = None):
-        x = self._fuse(obs, lidar)
+    def evaluate_actions(
+        self,
+        obs: torch.Tensor,
+        raw_act: torch.Tensor,
+        lidar: torch.Tensor | None = None,
+        peri: torch.Tensor | None = None,
+    ):
+        x = self._fuse(obs, lidar, peri)
         mean = self.actor(x)
         std = torch.exp(self.log_std.clamp(-4.0, 1.0))
         dist = Normal(mean, std)
@@ -205,6 +277,7 @@ class PPOConfig:
     torch_threads: int = 2
     device: str = "auto"  # "auto" benchmarks CPU vs MPS
     use_vision: bool = True
+    use_peri: bool = True
 
 
 def benchmark_devices(obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM, batch_inf: int = 512, batch_upd: int = 2048) -> dict[str, Any]:
@@ -298,7 +371,8 @@ def evaluate_policy(
         norm_o = obs_norm.normalize(obs)
         o_t = torch.from_numpy(norm_o).to(device)
         l_t = torch.from_numpy(env.sim.lidar).to(device) if model.use_vision else None
-        act_t, _, _ = model.act(o_t, l_t, deterministic=True)
+        p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if model.use_peri else None
+        act_t, _, _ = model.act(o_t, l_t, deterministic=True, peri=p_t)
         act_np = act_t.cpu().numpy().astype(np.float32)
         obs, rew, term, trunc, info = env.step(act_np)
         if rec is not None and t < max_steps:
@@ -354,9 +428,11 @@ def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
     ckpt = torch.load(path, map_location=device, weights_only=False)
     raw_cfg = dict(ckpt["config"])
     has_vision = any(k.startswith("vision.") for k in ckpt["model_state"].keys())
+    has_peri = any(k.startswith("peri.") for k in ckpt["model_state"].keys())
     raw_cfg["use_vision"] = has_vision
+    raw_cfg["use_peri"] = has_peri
     cfg = PPOConfig(**raw_cfg)
-    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=has_vision).to(device)
+    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=has_vision, use_peri=has_peri).to(device)
     model.load_state_dict(ckpt["model_state"])
     obs_norm = RunningObsNorm(OBS_DIM)
     obs_norm.load_state_dict(ckpt["obs_norm"])
@@ -399,7 +475,7 @@ def train_ppo(
         difficulty=cfg.difficulty,
         reward_weights=reward_weights,
     )
-    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=cfg.use_vision).to(device)
+    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=cfg.use_vision, use_peri=cfg.use_peri).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     obs_norm = RunningObsNorm(OBS_DIM)
 
@@ -408,6 +484,7 @@ def train_ppo(
     # Preallocated rollout buffers (NEVER alias sim arrays!)
     buf_obs = np.empty((T, N, OBS_DIM), dtype=np.float32)
     buf_lidar = np.empty((T, N, LIDAR_DIM), dtype=np.float16) if cfg.use_vision else None
+    buf_peri = np.empty((T, N, PERI_DIM), dtype=np.float16) if cfg.use_peri else None
     buf_act = np.empty((T, N, ACT_DIM), dtype=np.float32)
     buf_logp = np.empty((T, N), dtype=np.float32)
     buf_rew = np.empty((T, N), dtype=np.float32)
@@ -449,10 +526,13 @@ def train_ppo(
             buf_obs[t] = norm_obs
             if buf_lidar is not None:
                 buf_lidar[t] = env.sim.lidar.astype(np.float16)
+            if buf_peri is not None:
+                buf_peri[t] = env.sim.peri_lidar.astype(np.float16)
             o_t = torch.from_numpy(norm_obs).to(device)
             l_t = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
+            p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
             with torch.no_grad():
-                raw_act_t, logp_t, val_t = model.act(o_t, l_t)
+                raw_act_t, logp_t, val_t = model.act(o_t, l_t, peri=p_t)
             raw_act_np = raw_act_t.cpu().numpy().astype(np.float32)
             clipped_act_np = np.clip(raw_act_np, -1.0, 1.0)
             buf_act[t] = raw_act_np
@@ -475,7 +555,8 @@ def train_ppo(
                 with torch.no_grad():
                     trunc_o = torch.from_numpy(obs_norm.normalize(obs[trunc_idx])).to(device)
                     trunc_l = torch.from_numpy(env.sim.lidar[trunc_idx]).to(device) if cfg.use_vision else None
-                    trunc_v = model.value(trunc_o, trunc_l).cpu().numpy().astype(np.float32)
+                    trunc_p = torch.from_numpy(env.sim.peri_lidar[trunc_idx]).to(device) if cfg.use_peri else None
+                    trunc_v = model.value(trunc_o, trunc_l, trunc_p).cpu().numpy().astype(np.float32)
                 buf_boot[t] = 0.0
                 buf_boot[t, trunc_idx] = trunc_v
             else:
@@ -492,7 +573,8 @@ def train_ppo(
         with torch.no_grad():
             last_o = torch.from_numpy(obs_norm.normalize(obs)).to(device)
             last_l = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
-            last_val = model.value(last_o, last_l).cpu().numpy().astype(np.float32)
+            last_p = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
+            last_val = model.value(last_o, last_l, last_p).cpu().numpy().astype(np.float32)
 
         adv = np.zeros((T, N), dtype=np.float32)
         last_gae = np.zeros((N,), dtype=np.float32)
@@ -510,6 +592,7 @@ def train_ppo(
         # Flatten
         f_obs = torch.from_numpy(buf_obs.reshape(T * N, OBS_DIM)).to(device)
         f_lidar_np = buf_lidar.reshape(T * N, LIDAR_DIM) if buf_lidar is not None else None
+        f_peri_np = buf_peri.reshape(T * N, PERI_DIM) if buf_peri is not None else None
         f_act = torch.from_numpy(buf_act.reshape(T * N, ACT_DIM)).to(device)
         f_logp = torch.from_numpy(buf_logp.reshape(T * N)).to(device)
         f_adv = torch.from_numpy(adv.reshape(T * N)).to(device)
@@ -526,11 +609,10 @@ def train_ppo(
             perm = torch.randperm(batch_n, device=device)
             for start in range(0, batch_n, mb):
                 idx = perm[start : start + mb]
-                if f_lidar_np is not None:
-                    mb_lidar = torch.from_numpy(f_lidar_np[idx.cpu().numpy()].astype(np.float32)).to(device)
-                else:
-                    mb_lidar = None
-                new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar)
+                idx_np = idx.cpu().numpy() if (f_lidar_np is not None or f_peri_np is not None) else None
+                mb_lidar = torch.from_numpy(f_lidar_np[idx_np].astype(np.float32)).to(device) if f_lidar_np is not None else None
+                mb_peri = torch.from_numpy(f_peri_np[idx_np].astype(np.float32)).to(device) if f_peri_np is not None else None
+                new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
                 log_ratio = new_lp - f_logp[idx]
                 ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
                 approx_kl = ((ratio - 1.0) - log_ratio).mean().item()

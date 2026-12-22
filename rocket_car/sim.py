@@ -12,9 +12,10 @@ from .config import (
     NUM_THRUSTERS,
     NUM_WHEELS,
     OBS_DIM,
+    PERI_DIM,
     SimConfig,
 )
-from .kernels import lidar_kernel, reset_all_kernel, seed_rng_kernel, step_kernel
+from .kernels import lidar_kernel, peri_lidar_kernel, reset_all_kernel, seed_rng_kernel, step_kernel
 from .world import WorldGeometry
 
 
@@ -47,6 +48,7 @@ class RocketCarSim:
         self._thruster_force = np.ascontiguousarray(self.config.thruster_force, dtype=np.float32)
         self._obs_ray_dirs = np.ascontiguousarray(self.config.obs_ray_dirs, dtype=np.float32)
         self._lidar_ray_dirs = np.ascontiguousarray(self.config.lidar_ray_dirs, dtype=np.float32)
+        self._peri_ray_dirs = np.ascontiguousarray(self.config.peri_ray_dirs, dtype=np.float32)
 
         n = self.num_cars
 
@@ -76,6 +78,7 @@ class RocketCarSim:
         # In-place RL output buffers
         self.obs = np.zeros((n, OBS_DIM), dtype=np.float32)
         self.lidar = np.ones((n, LIDAR_DIM), dtype=np.float32)
+        self.peri_lidar = np.ones((n, PERI_DIM), dtype=np.float32)
         self.car_goals = np.tile(np.array(self.config.goal_pos, dtype=np.float32), (n, 1))
         self.rew = np.zeros((n,), dtype=np.float32)
         self.terminated = np.zeros((n,), dtype=np.bool_)
@@ -92,6 +95,7 @@ class RocketCarSim:
         self.hull_collision_t = torch.from_numpy(self.hull_collision)
         self.car_goals_t = torch.from_numpy(self.car_goals)
         self.lidar_t = torch.from_numpy(self.lidar)
+        self.peri_lidar_t = torch.from_numpy(self.peri_lidar)
 
         self.reset(seed=self.seed)
 
@@ -137,6 +141,20 @@ class RocketCarSim:
             self._geom["arc_params"],
             self._geom["arc_bsphere"],
             self.lidar,
+        )
+        peri_lidar_kernel(
+            self.pos,
+            self.quat,
+            self._peri_ray_dirs,
+            np.float32(self.config.peri_max_dist),
+            self._geom["box_center"],
+            self._geom["box_half"],
+            self._geom["box_rot"],
+            self._geom["arc_center"],
+            self._geom["arc_rot"],
+            self._geom["arc_params"],
+            self._geom["arc_bsphere"],
+            self.peri_lidar,
         )
         return self.lidar
 

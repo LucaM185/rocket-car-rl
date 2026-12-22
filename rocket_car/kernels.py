@@ -1590,3 +1590,47 @@ def lidar_kernel(
                 lidar_out[i, r_idx] = t * inv_max
             else:
                 lidar_out[i, r_idx] = F1
+
+
+@njit(parallel=True, fastmath=FASTMATH, cache=True)
+def peri_lidar_kernel(
+    pos, quat,
+    peri_ray_dirs, peri_max_dist,
+    box_center, box_half, box_rot,
+    arc_center, arc_rot, arc_params, arc_bsphere,
+    peri_out,
+):
+    """Cast 360-degree peripheral laser grid (48x12=576 rays, ~1/3 fovea res) into float32[N, 576].
+
+    Separate parallel kernel so `step_kernel` and `lidar_kernel` are never recompiled.
+    """
+    n = pos.shape[0]
+    n_rays = peri_ray_dirs.shape[0]
+    inv_max = F1 / peri_max_dist
+
+    for i in prange(n):
+        px = pos[i, 0]
+        py = pos[i, 1]
+        pz = pos[i, 2]
+        qw = quat[i, 0]
+        qx = quat[i, 1]
+        qy = quat[i, 2]
+        qz = quat[i, 3]
+        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(qw, qx, qy, qz)
+
+        for r_idx in range(n_rays):
+            bdx = peri_ray_dirs[r_idx, 0]
+            bdy = peri_ray_dirs[r_idx, 1]
+            bdz = peri_ray_dirs[r_idx, 2]
+            wdx = r00 * bdx + r01 * bdy + r02 * bdz
+            wdy = r10 * bdx + r11 * bdy + r12 * bdz
+            wdz = r20 * bdx + r21 * bdy + r22 * bdz
+            t, _, _, _ = _raycast_world(
+                px, py, pz, wdx, wdy, wdz, peri_max_dist,
+                box_center, box_half, box_rot,
+                arc_center, arc_rot, arc_params, arc_bsphere,
+            )
+            if t < peri_max_dist:
+                peri_out[i, r_idx] = t * inv_max
+            else:
+                peri_out[i, r_idx] = F1

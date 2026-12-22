@@ -224,10 +224,12 @@ export class ThrusterRenderer {
 
         const baseLen = n.length;
         const baseRad = n.radius;
+        // Nonlinear brightness/length curve so 10-30% side/front/bottom RCS bursts stay clearly visible
+        const visLv = Math.pow(Math.max(0, Math.min(1, level)), 0.62);
         const pulse = 0.92 + 0.08 * Math.sin(time * 47.0 + c * 3.1 + t * 5.7);
-        const coreLen = (0.20 + baseLen * level) * (1 + stretch) * pulse;
+        const coreLen = (0.28 + baseLen * visLv) * (1 + stretch) * pulse;
         const mistLen = coreLen * 1.45;
-        const radScale = baseRad * (0.65 + 0.45 * level);
+        const radScale = baseRad * (0.72 + 0.42 * visLv);
 
         this.tmpQuat.setFromUnitVectors(this.upY, this.tmpJetDir);
 
@@ -235,20 +237,20 @@ export class ThrusterRenderer {
         this.tmpScale.set(radScale, coreLen, radScale);
         this.tmpMat.compose(this.tmpNozzlePos, this.tmpQuat, this.tmpScale);
         this.coreMesh.setMatrixAt(slot, this.tmpMat);
-        this.coreIntensities[slot] = level;
+        this.coreIntensities[slot] = visLv;
 
         // Soft mist sheath
         this.tmpScale.set(radScale * 1.45, mistLen, radScale * 1.45);
         this.tmpMat.compose(this.tmpNozzlePos, this.tmpQuat, this.tmpScale);
         this.mistMesh.setMatrixAt(slot, this.tmpMat);
-        this.mistIntensities[slot] = level;
+        this.mistIntensities[slot] = visLv;
 
         // Nozzle glow disc (aligned with exact exhaust direction)
         this.tmpQuat.setFromUnitVectors(this.upY, this.tmpExhaustDir);
         this.tmpScale.set(radScale * 1.15, 1, radScale * 1.15);
         this.tmpMat.compose(this.tmpNozzlePos, this.tmpQuat, this.tmpScale);
         this.nozzleMesh.setMatrixAt(slot, this.tmpMat);
-        this.nozzleIntensities[slot] = level;
+        this.nozzleIntensities[slot] = visLv;
 
         slot++;
       }
