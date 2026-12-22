@@ -548,6 +548,8 @@ def train_ppo(
             pos_s = sim_s.pos[:sn]
             up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
             all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
+            # Refresh world geometry for procedural levels (e.g. level11_vision_holes)
+            cur_world = serialize_world(env.sim) if cfg.level == "level11_vision_holes" else _live_world
             payload = {
                 "state": state_str,
                 "source": "cli",
@@ -570,7 +572,7 @@ def train_ppo(
                 "reward_terms": {k: round(v, 4) for k, v in terms_d.items()},
                 "wp_funnel": funnel,
                 "history": hist_list[-180:],
-                "world": _live_world,
+                "world": cur_world,
                 "waypoints": _live_wps,
                 "swarm": {
                     "type": "train_swarm",
@@ -602,6 +604,11 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
+        # Domain-randomize procedural wall holes every 6 updates (~13s of flight per layout)
+        if cfg.level == "level11_vision_holes" and upd > 1 and (upd - 1) % 6 == 0:
+            new_obs = env.randomize_layout()
+            if new_obs is not None:
+                obs = new_obs
         if live_weights:
             for wk, wv in list(live_weights.items()):
                 if wk in env.reward_weights:

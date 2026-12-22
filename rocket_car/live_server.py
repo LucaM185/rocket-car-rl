@@ -352,6 +352,12 @@ async def run_server(
             sim = state["sim"]
             state["manual_pole_active"] = False
             state["manual_pole_pos"] = None
+            if state["level"] == "level11_vision_holes":
+                from .levels import randomize_vision_holes
+                randomize_vision_holes(sim.world, sim._geom, rng, 0.0)
+                init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
+                state["last_init_pkt"] = init_pkt
+                broadcast_threadsafe(init_pkt)
             sim.reset(seed=int(rng.integers(0, 1_000_000)))
             if state["stuck_ticks"] is not None:
                 state["stuck_ticks"].fill(0)
@@ -749,6 +755,14 @@ async def run_server(
                     with _NUMBA_LOCK:
                         lvl = state["level"]
                         gwps = state["gauntlet_wps"]
+                        if lvl == "level11_vision_holes":
+                            from .levels import randomize_vision_holes
+                            randomize_vision_holes(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
+                            init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
+                            state["last_init_pkt"] = init_pkt
+                            broadcast_threadsafe(init_pkt)
+                            continue
                         if lvl == "level10_gauntlet" and gwps is not None:
                             wp = gwps[int(rng.integers(0, len(gwps)))]
                             gx, gy, gz = wp.pos

@@ -239,7 +239,18 @@ class LevelEnv:
                 self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - self.sim.car_goals, axis=1).astype(np.float32)
                 self.state.prev_vert_err[:] = np.abs(self.sim.car_goals[:, 1] - self.sim.pos[:, 1]).astype(np.float32)
             self.sim.sync_pole_obs()
+        if self.level_name == "level11_vision_holes":
+            self.sim.car_goals[:, :] = self.goal_np[None, :]
+            self.sim.sync_pole_obs()
         return obs
+
+    def randomize_layout(self, seed: int | None = None) -> np.ndarray | None:
+        """Procedurally randomize wall hole positions in place (for level11_vision_holes)."""
+        if self.level_name != "level11_vision_holes":
+            return None
+        rng = np.random.default_rng(seed) if seed is not None else self._pole_rng
+        randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
+        return self.reset()
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
         """Set each car's active target pole (sim.car_goals) to its current gauntlet waypoint."""
@@ -1236,6 +1247,173 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     return rew, terms, finished, fail
 
 
+# ---------------------------------------------------------------------------
+# Level 11: Procedural Random Wall Holes (Pure Vision Navigation)
+# ---------------------------------------------------------------------------
+VISION_HOLE_WALL_ZS: tuple[float, ...] = (22.0, 44.0, 66.0, 88.0, 110.0, 132.0)
+_VH_CORRIDOR_HW: float = 12.0
+_VH_CEIL_Y: float = 11.0
+_VH_WALL_HZ: float = 0.55
+
+
+def _hole_boxes_for_wall(
+    wz: float, hx: float, hy: float, hw: float, hh: float
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+    """Return 4 OBB (center, half_extents) tuples forming a solid wall with a rectangular hole."""
+    x_min, x_max = -_VH_CORRIDOR_HW, _VH_CORRIDOR_HW
+    y_min, y_max = 0.0, _VH_CEIL_Y
+    hl = max(x_min + 0.8, hx - 0.5 * hw)
+    hr = min(x_max - 0.8, hx + 0.5 * hw)
+    hb = max(y_min + 0.05, hy - 0.5 * hh)
+    ht = min(y_max - 0.8, hy + 0.5 * hh)
+
+    # 1. Left jamb
+    lw = max(0.2, hl - x_min)
+    b_left = ((x_min + 0.5 * lw, 0.5 * y_max, wz), (0.5 * lw, 0.5 * y_max, _VH_WALL_HZ))
+    # 2. Right jamb
+    rw = max(0.2, x_max - hr)
+    b_right = ((hr + 0.5 * rw, 0.5 * y_max, wz), (0.5 * rw, 0.5 * y_max, _VH_WALL_HZ))
+    # 3. Bottom sill (under hole)
+    bw = max(0.2, hr - hl)
+    bh = max(0.05, hb - y_min)
+    b_bot = ((0.5 * (hl + hr), y_min + 0.5 * bh, wz), (0.5 * bw, 0.5 * bh, _VH_WALL_HZ))
+    # 4. Top lintel (above hole)
+    th = max(0.2, y_max - ht)
+    b_top = ((0.5 * (hl + hr), ht + 0.5 * th, wz), (0.5 * bw, 0.5 * th, _VH_WALL_HZ))
+    return [b_left, b_right, b_bot, b_top]
+
+
+def randomize_vision_holes(
+    world: WorldGeometry,
+    sim_geom: dict[str, np.ndarray] | None,
+    rng: np.random.Generator,
+    difficulty: float = 0.0,
+) -> list[tuple[float, float, float]]:
+    """Overwrite the 6 wall-hole segments in place (boxes 4..27) with fresh random holes.
+
+    Returns list of (hole_x, hole_y, wall_z) for diagnostics/logging only — NEVER fed to obs!
+    """
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    hole_w = 6.4 - 2.0 * d   # 6.4m -> 4.4m (car width ~1.9m)
+    hole_h = 4.4 - 1.4 * d   # 4.4m -> 3.0m (car height ~1.1m)
+    holes: list[tuple[float, float, float]] = []
+    box_idx = 4  # 0=floor, 1=left rail, 2=right rail, 3=ceiling
+    for wz in VISION_HOLE_WALL_ZS:
+        hx = float(rng.uniform(-6.5, 6.5))
+        hy = float(rng.uniform(2.0, 5.6))
+        holes.append((hx, hy, wz))
+        segs = _hole_boxes_for_wall(wz, hx, hy, hole_w, hole_h)
+        for center, half in segs:
+            world._boxes[box_idx] = (center, half, (0.0, 0.0, 0.0), 1)
+            if sim_geom is not None and box_idx < sim_geom["box_center"].shape[0]:
+                sim_geom["box_center"][box_idx] = np.array(center, dtype=np.float32)
+                sim_geom["box_half"][box_idx] = np.array(half, dtype=np.float32)
+            box_idx += 1
+    return holes
+
+
+def _build_level11(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    """Enclosed 156m corridor with 6 procedural random-hole walls (vision-only navigation)."""
+    w = WorldGeometry()
+    # Box 0: Floor (z in [-8, 148], top at y=0)
+    w.add_box(center=(0.0, -0.5, 70.0), half_extents=(_VH_CORRIDOR_HW, 0.5, 78.0), flags=0)
+    # Box 1 & 2: Left & Right corridor walls (prevent bypassing around outside)
+    w.add_box(center=(-(_VH_CORRIDOR_HW + 0.5), 0.5 * _VH_CEIL_Y, 70.0), half_extents=(0.5, 0.5 * _VH_CEIL_Y, 78.0), flags=1)
+    w.add_box(center=((_VH_CORRIDOR_HW + 0.5), 0.5 * _VH_CEIL_Y, 70.0), half_extents=(0.5, 0.5 * _VH_CEIL_Y, 78.0), flags=1)
+    # Box 3: Corridor ceiling (prevents flying over walls; must thread the holes!)
+    w.add_box(center=(0.0, _VH_CEIL_Y + 0.5, 70.0), half_extents=(_VH_CORRIDOR_HW + 1.0, 0.5, 78.0), flags=1)
+    # Boxes 4..27: 6 walls x 4 segments (seeded deterministically; randomized per rollout in training)
+    rng = np.random.default_rng(55555)
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    hole_w = 6.4 - 2.0 * d
+    hole_h = 4.4 - 1.4 * d
+    for wz in VISION_HOLE_WALL_ZS:
+        hx = float(rng.uniform(-6.5, 6.5))
+        hy = float(rng.uniform(2.0, 5.6))
+        for center, half in _hole_boxes_for_wall(wz, hx, hy, hole_w, hole_h):
+            w.add_box(center=center, half_extents=half, flags=1)
+
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=1.2,
+        spawn_yaw_noise=0.15,
+        # Centerline goal ONLY — never leaks random hole (x, y)!
+        goal_pos=(0.0, 2.5, 142.0),
+        goal_radius=5.0,
+        max_episode_steps=450,
+    )
+    return w, cfg
+
+
+def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    vel = env.sim.vel
+    quat = env.sim.quat
+    up_y = _body_up_y(quat)
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
+
+    # Strict forward progress along +Z (goal is on centerline; car MUST use vision to find holes)
+    delta_z = np.clip(pos[:, 2] - pre_pos[:, 2], -5.0, 5.0).astype(np.float32)
+    env.state.prev_dist = np.maximum(0.0, 142.0 - pos[:, 2]).astype(np.float32)
+
+    # Count how many of the 6 walls each car has cleared
+    wall_zs = np.array(VISION_HOLE_WALL_ZS, dtype=np.float32)
+    cleared = np.sum(pos[:, 2:3] > (wall_zs[None, :] + 1.2), axis=1).astype(np.int32)
+    newly_cleared = np.maximum(0, cleared - env.state.wp_idx).astype(np.float32)
+    env.state.wp_idx = np.maximum(env.state.wp_idx, cleared)
+    env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+
+    inverted = up_y < -0.25
+    env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
+    belly_fail = env.state.inverted_steps >= 30
+
+    wall_hit = np.maximum.reduce([
+        env.sim.hull_collision[:, 0],
+        env.sim.hull_collision[:, 1],
+        env.sim.hull_collision[:, 2],
+        env.sim.hull_collision[:, 3],
+    ])
+    roof_hit = env.sim.hull_collision[:, 4]
+    any_hull = env.sim.hull_collision[:, 6]
+    pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
+    speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
+    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.0)).astype(np.float32)
+    env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
+
+    # Fixed objective: pass all 6 random walls and reach the end zone (z >= 138m)
+    finished = (pos[:, 2] >= 138.0) & (~fell_mask) & (~belly_fail)
+
+    r_prog = wt["w_progress"] * delta_z
+    r_gate = wt["w_gate"] * newly_cleared
+    r_wall = -wt["w_wall_hit"] * wall_hit
+    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 6.0 * roof_hit - 16.0 * belly_fail.astype(np.float32)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.6
+    r_stall = -0.08 * ((speed < 1.8) & (~finished)).astype(np.float32)
+    r_succ = wt["w_success"] * finished.astype(np.float32) + 60.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(delta_z, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stall + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog,
+        "gate": r_gate,
+        "wall_pen": r_wall,
+        "crash_pen": r_crash,
+        "scrape_pen": r_scrape,
+        "flip_pen": r_flip,
+        "stall_pen": r_stall,
+        "success": r_succ,
+        "fall": r_fall,
+        "time": r_time,
+        "ctrl": r_ctrl,
+    }
+    fail = belly_fail
+    return rew, terms, finished, fail
+
+
 _STD_BOUNDS = {
     "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
     "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
@@ -1348,5 +1526,23 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         },
         build_world=_build_level10,
         compute_reward_and_success=_rew_level10,
+    ),
+    "level11_vision_holes": LevelSpec(
+        name="level11_vision_holes",
+        objective_text="Use Fovea + 360° Lidar vision to locate and fly cleanly through 6 procedurally randomized wall holes in an enclosed corridor without hitting walls.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 2.2, "Forward +Z progress weight"),
+            "w_gate": WeightBound(5.0, 60.0, 25.0, "Bonus per random wall hole cleared"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 3.0, "Per-step penalty for hitting any wall (F/B/L/R)"),
+            "w_crash": WeightBound(0.0, 20.0, 10.0, "High-speed wall impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.5, "Hull scraping penalty"),
+            "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
+            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal bonus for clearing all 6 random walls"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.05, 0.015, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
+        },
+        build_world=_build_level11,
+        compute_reward_and_success=_rew_level11,
     ),
 }
