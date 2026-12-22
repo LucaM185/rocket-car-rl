@@ -181,6 +181,7 @@ class LevelEnv:
 
         self.world, self.config = self.spec.build_world(self.difficulty)
         self.vision_holes = np.array(_extract_vision_holes(self.world), dtype=np.float32) if level_name == "level11_vision_holes" else None
+        self.proc_waypoints = np.array(_generate_proc_arena_waypoints(self.world, np.random.default_rng(self.seed + 77)), dtype=np.float32) if level_name == "level12_proc_arena" else None
         self.sim = RocketCarSim(
             num_cars=self.num_cars,
             world=self.world,
@@ -205,6 +206,8 @@ class LevelEnv:
         self.world, self.config = self.spec.build_world(self.difficulty)
         if self.level_name == "level11_vision_holes":
             self.vision_holes = np.array(_extract_vision_holes(self.world), dtype=np.float32)
+        if self.level_name == "level12_proc_arena":
+            self.proc_waypoints = np.array(_generate_proc_arena_waypoints(self.world, self._pole_rng), dtype=np.float32)
         self.sim = RocketCarSim(
             num_cars=self.num_cars,
             world=self.world,
@@ -251,16 +254,25 @@ class LevelEnv:
             if self.vision_holes is not None:
                 h0 = self.vision_holes[0]
                 self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - h0[None, :], axis=1).astype(np.float32)
+        if self.level_name == "level12_proc_arena" and self.proc_waypoints is not None:
+            wp0 = self.proc_waypoints[0]
+            self.sim.car_goals[:, :] = wp0[None, :]
+            self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - wp0[None, :], axis=1).astype(np.float32)
+            self.sim.sync_pole_obs()
         return obs
 
     def randomize_layout(self, seed: int | None = None) -> np.ndarray | None:
-        """Procedurally randomize wall hole positions in place (for level11_vision_holes)."""
-        if self.level_name != "level11_vision_holes":
-            return None
+        """Procedurally randomize geometry/waypoints in place (level11_vision_holes & level12_proc_arena)."""
         rng = np.random.default_rng(seed) if seed is not None else self._pole_rng
-        holes = randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
-        self.vision_holes = np.array(holes, dtype=np.float32)
-        return self.reset()
+        if self.level_name == "level11_vision_holes":
+            holes = randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
+            self.vision_holes = np.array(holes, dtype=np.float32)
+            return self.reset()
+        if self.level_name == "level12_proc_arena":
+            wps = randomize_proc_arena(self.world, self.sim._geom, rng, self.difficulty)
+            self.proc_waypoints = np.array(wps, dtype=np.float32)
+            return self.reset()
+        return None
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
         """Set each car's active target pole (sim.car_goals) to its current gauntlet waypoint."""
@@ -485,6 +497,11 @@ class LevelEnv:
         self.sim.obs[idxs, 43:50] = 0.0
 
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
+        if self.level_name == "level12_proc_arena" and self.proc_waypoints is not None:
+            wp0 = self.proc_waypoints[0]
+            self.sim.car_goals[idxs, :] = wp0[None, :]
+            self.state.prev_dist[idxs] = np.linalg.norm(self.sim.pos[idxs] - wp0[None, :], axis=1).astype(np.float32)
+            self.sim.sync_pole_obs()
         if self.level_name == "level10_gauntlet":
             self._sync_gauntlet_waypoints(mask)
             if self.recovery_spawns:
@@ -1489,6 +1506,262 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     return rew, terms, finished, fail
 
 
+# ---------------------------------------------------------------------------
+# Level 12: Procedurally Generated 3D World + Random Waypoints (Speed Focus)
+# ---------------------------------------------------------------------------
+_PA_HALF: float = 36.0
+_PA_N_ISLANDS: int = 6
+_PA_N_WALLS: int = 10
+_PA_N_BRIDGES: int = 4
+_PA_N_WAYPOINTS: int = 6
+
+
+def _sample_proc_arena_boxes(
+    rng: np.random.Generator, difficulty: float = 0.0
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float], int]], list[tuple[float, float, float]]]:
+    """Generate 20 procedural obstacle boxes (6 islands + 10 walls + 4 bridges) + 6 random 3D waypoints."""
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float], int]] = []
+    islands: list[tuple[float, float, float, float, float]] = []
+
+    for _ in range(_PA_N_ISLANDS):
+        hx = float(rng.uniform(4.2, 6.8))
+        hz = float(rng.uniform(4.2, 6.8))
+        top_y = float(rng.uniform(2.2, 7.2 + 1.5 * d))
+        cx, cz = 18.0, 18.0
+        for _try in range(24):
+            tx = float(rng.uniform(-_PA_HALF + hx + 2.0, _PA_HALF - hx - 2.0))
+            tz = float(rng.uniform(-_PA_HALF + hz + 2.0, _PA_HALF - hz - 2.0))
+            if math.hypot(tx, tz) < 10.5:
+                continue
+            if all(abs(tx - ix) > (hx + ihx + 3.0) or abs(tz - iz) > (hz + ihz + 3.0) for ix, _, iz, ihx, ihz in islands):
+                cx, cz = tx, tz
+                break
+        islands.append((cx, top_y, cz, hx, hz))
+        boxes.append(((cx, top_y - 0.5, cz), (hx, 0.5, hz), 1))
+
+    for _ in range(_PA_N_WALLS):
+        orient_x = bool(rng.random() < 0.5)
+        span = float(rng.uniform(3.2, 6.2 + 1.5 * d))
+        h = float(rng.uniform(2.0, 4.2 + 1.2 * d))
+        hx, hz = (span, 0.55) if orient_x else (0.55, span)
+        wx, wz = 14.0, -14.0
+        for _try in range(20):
+            tx = float(rng.uniform(-_PA_HALF + 5.0, _PA_HALF - 5.0))
+            tz = float(rng.uniform(-_PA_HALF + 5.0, _PA_HALF - 5.0))
+            if math.hypot(tx, tz) < 8.5:
+                continue
+            wx, wz = tx, tz
+            break
+        boxes.append(((wx, h, wz), (hx, h, hz), 1))
+
+    for _ in range(_PA_N_BRIDGES):
+        bx = float(rng.uniform(-22.0, 22.0))
+        bz = float(rng.uniform(-22.0, 22.0))
+        by = float(rng.uniform(5.5, 9.0))
+        if rng.random() < 0.5:
+            boxes.append(((bx, by, bz), (float(rng.uniform(4.5, 7.5)), 0.45, 2.2), 1))
+        else:
+            boxes.append(((bx, by, bz), (2.2, 0.45, float(rng.uniform(4.5, 7.5))), 1))
+
+    waypoints: list[tuple[float, float, float]] = []
+    prev = (0.0, 0.72, 0.0)
+    for _ in range(_PA_N_WAYPOINTS):
+        best_pt = (0.0, 0.72, 20.0)
+        for _try in range(30):
+            roll = float(rng.random())
+            if roll < 0.55 and islands:
+                ix, iy, iz, ihx, ihz = islands[int(rng.integers(0, len(islands)))]
+                pt = (
+                    float(rng.uniform(ix - ihx * 0.65, ix + ihx * 0.65)),
+                    iy + 0.85,
+                    float(rng.uniform(iz - ihz * 0.65, iz + ihz * 0.65)),
+                )
+            elif roll < 0.78:
+                pt = (
+                    float(rng.uniform(-28.0, 28.0)),
+                    float(rng.uniform(2.8, 7.0)),
+                    float(rng.uniform(-28.0, 28.0)),
+                )
+            else:
+                pt = (
+                    float(rng.uniform(-28.0, 28.0)),
+                    0.85,
+                    float(rng.uniform(-28.0, 28.0)),
+                )
+            if math.hypot(pt[0] - prev[0], pt[2] - prev[2]) >= 16.0:
+                best_pt = pt
+                break
+        waypoints.append(best_pt)
+        prev = best_pt
+    return boxes, waypoints
+
+
+def _generate_proc_arena_waypoints(world: WorldGeometry, rng: np.random.Generator) -> list[tuple[float, float, float]]:
+    """Sample 6 random 3D waypoints compatible with existing proc arena boxes."""
+    islands = []
+    for idx in range(5, min(5 + _PA_N_ISLANDS, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        islands.append((float(c[0]), float(c[1] + h[1]), float(c[2]), float(h[0]), float(h[2])))
+    waypoints: list[tuple[float, float, float]] = []
+    prev = (0.0, 0.72, 0.0)
+    for _ in range(_PA_N_WAYPOINTS):
+        best_pt = (16.0, 0.85, 16.0)
+        for _try in range(30):
+            if rng.random() < 0.55 and islands:
+                ix, iy, iz, ihx, ihz = islands[int(rng.integers(0, len(islands)))]
+                pt = (float(rng.uniform(ix - ihx * 0.6, ix + ihx * 0.6)), iy + 0.85, float(rng.uniform(iz - ihz * 0.6, iz + ihz * 0.6)))
+            elif rng.random() < 0.5:
+                pt = (float(rng.uniform(-28.0, 28.0)), float(rng.uniform(2.8, 7.0)), float(rng.uniform(-28.0, 28.0)))
+            else:
+                pt = (float(rng.uniform(-28.0, 28.0)), 0.85, float(rng.uniform(-28.0, 28.0)))
+            if math.hypot(pt[0] - prev[0], pt[2] - prev[2]) >= 16.0:
+                best_pt = pt
+                break
+        waypoints.append(best_pt)
+        prev = best_pt
+    return waypoints
+
+
+def randomize_proc_arena(
+    world: WorldGeometry,
+    sim_geom: dict[str, np.ndarray] | None,
+    rng: np.random.Generator,
+    difficulty: float = 0.0,
+) -> list[tuple[float, float, float]]:
+    """Overwrite procedural obstacle boxes (5..24) in place and return 6 fresh random 3D waypoints."""
+    boxes, waypoints = _sample_proc_arena_boxes(rng, difficulty)
+    for k, (center, half, flags) in enumerate(boxes):
+        b_idx = 5 + k
+        if b_idx < len(world._boxes):
+            world._boxes[b_idx] = (center, half, (0.0, 0.0, 0.0), flags)
+            if sim_geom is not None and b_idx < sim_geom["box_center"].shape[0]:
+                sim_geom["box_center"][b_idx] = np.array(center, dtype=np.float32)
+                sim_geom["box_half"][b_idx] = np.array(half, dtype=np.float32)
+    return waypoints
+
+
+def _build_level12(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    """72x72m procedurally generated 3D obstacle arena with 6 random 3D waypoints (speed-focused)."""
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(_PA_HALF, 0.5, _PA_HALF), flags=0)
+    w.add_box(center=(-(_PA_HALF + 0.5), 3.0, 0.0), half_extents=(0.5, 3.0, _PA_HALF + 1.0), flags=1)
+    w.add_box(center=((_PA_HALF + 0.5), 3.0, 0.0), half_extents=(0.5, 3.0, _PA_HALF + 1.0), flags=1)
+    w.add_box(center=(0.0, 3.0, -(_PA_HALF + 0.5)), half_extents=(_PA_HALF + 1.0, 3.0, 0.5), flags=1)
+    w.add_box(center=(0.0, 3.0, (_PA_HALF + 0.5)), half_extents=(_PA_HALF + 1.0, 3.0, 0.5), flags=1)
+    rng = np.random.default_rng(77777)
+    boxes, waypoints = _sample_proc_arena_boxes(rng, difficulty)
+    for center, half, flags in boxes:
+        w.add_box(center=center, half_extents=half, flags=flags)
+
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=1.5,
+        spawn_yaw_noise=math.pi,
+        goal_pos=waypoints[0],
+        goal_radius=3.8,
+        max_episode_steps=450,
+    )
+    return w, cfg
+
+
+def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    vel = env.sim.vel
+    quat = env.sim.quat
+    up_y = _body_up_y(quat)
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
+
+    wps = env.proc_waypoints
+    n_wp = len(wps) if wps is not None else 1
+    goals = env.sim.car_goals
+    diff = goals - pos
+    dist = np.linalg.norm(diff, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -6.0, 6.0).astype(np.float32)
+    env.state.prev_dist = dist
+
+    dir_g = diff / (dist[:, None] + 1e-4)
+    approach_spd = np.clip(np.sum(vel * dir_g, axis=1), 0.0, 40.0).astype(np.float32)
+
+    inverted = up_y < -0.25
+    env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
+    belly_fail = env.state.inverted_steps >= 30
+
+    wall_hit = np.maximum.reduce([
+        env.sim.hull_collision[:, 0],
+        env.sim.hull_collision[:, 1],
+        env.sim.hull_collision[:, 2],
+        env.sim.hull_collision[:, 3],
+    ])
+    roof_hit = env.sim.hull_collision[:, 4]
+    any_hull = env.sim.hull_collision[:, 6]
+    pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
+    speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
+    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
+    env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
+
+    reached = dist <= env.config.goal_radius
+    finished = reached & (env.state.wp_idx >= n_wp - 1) & (~fell_mask) & (~belly_fail)
+    advance = reached & (env.state.wp_idx < n_wp - 1)
+
+    if np.any(advance) and wps is not None:
+        env.state.wp_idx[advance] += 1
+        env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+        a_idx = np.nonzero(advance)[0]
+        for ci in a_idx:
+            wi = min(int(env.state.wp_idx[ci]), n_wp - 1)
+            env.sim.car_goals[ci, :] = wps[wi]
+            env.state.prev_dist[ci] = float(np.linalg.norm(pos[ci] - wps[wi]))
+        env.sim.sync_pole_obs()
+
+    total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
+    accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished)
+    idle_stall = (speed < 1.5) & (~finished)
+    is_stuck = thrust_stuck | idle_stall
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit)
+    wp_spd_bonus = 25.0 * np.clip(speed / 22.0, 0.0, 1.0).astype(np.float32)
+    r_stage = (wt["w_stage"] + wp_spd_bonus) * advance.astype(np.float32)
+    r_wall = -wt["w_wall_hit"] * wall_hit
+    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 3.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
+    r_stuck = (
+        -wt["w_stuck"] * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
+        - 0.20 * idle_stall.astype(np.float32)
+    )
+    time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
+    r_succ = (
+        (wt["w_success"] + 300.0 * time_rem) * finished.astype(np.float32)
+        + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    )
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_speed + r_stage + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog,
+        "speed": r_speed,
+        "stage": r_stage,
+        "wall_pen": r_wall,
+        "crash_pen": r_crash,
+        "scrape_pen": r_scrape,
+        "flip_pen": r_flip,
+        "stuck_pen": r_stuck,
+        "success": r_succ,
+        "fall": r_fall,
+        "time": r_time,
+        "ctrl": r_ctrl,
+    }
+    fail = belly_fail
+    return rew, terms, finished, fail
+
+
 _STD_BOUNDS = {
     "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
     "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
@@ -1623,5 +1896,25 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         },
         build_world=_build_level11,
         compute_reward_and_success=_rew_level11,
+    ),
+    "level12_proc_arena": LevelSpec(
+        name="level12_proc_arena",
+        objective_text="Race at maximum speed through 6 randomly generated 3D waypoints inside a procedurally generated 3D obstacle world (floating islands, walls, bridges) using vision.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 2.8, "Delta-distance progress to active random 3D waypoint"),
+            "w_speed": WeightBound(0.0, 0.8, 0.30, "High approach-speed reward toward target"),
+            "w_stage": WeightBound(10.0, 100.0, 50.0, "Bonus per random 3D waypoint reached (+ speed bonus)"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 1.0, "Per-step penalty for hitting walls/obstacles"),
+            "w_crash": WeightBound(0.0, 20.0, 4.0, "High-speed impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.2, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 8.0, 2.0, "Strong thrust-vs-acceleration stuck penalty"),
+            "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Large full-course finish bonus (+ up to +300 speed bonus)"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.20, 0.08, "Strong per-step time cost (rewards fast completion)"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
+        },
+        build_world=_build_level12,
+        compute_reward_and_success=_rew_level12,
     ),
 }

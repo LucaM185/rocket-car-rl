@@ -526,8 +526,8 @@ def train_ppo(
         reward_weights=reward_weights,
         recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
     )
-    # Auto-enable CoordConv + heavy vision weighting for pure-vision random-hole navigation when training fresh
-    if cfg.level == "level11_vision_holes" and resume_from is None and not cfg.coord_conv:
+    # Auto-enable CoordConv + heavy vision weighting for procedural vision levels when training fresh
+    if cfg.level in ("level11_vision_holes", "level12_proc_arena") and resume_from is None and not cfg.coord_conv:
         cfg.coord_conv = True
         cfg.vision_dim = 32
         cfg.peri_dim = 24
@@ -606,8 +606,11 @@ def train_ppo(
             pos_s = sim_s.pos[:sn]
             up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
             all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
-            # Refresh world geometry for procedural levels (e.g. level11_vision_holes)
-            cur_world = serialize_world(env.sim) if cfg.level == "level11_vision_holes" else _live_world
+            # Refresh world geometry & waypoints for procedural levels
+            cur_world = serialize_world(env.sim) if cfg.level in ("level11_vision_holes", "level12_proc_arena") else _live_world
+            cur_wps = _live_wps
+            if cfg.level == "level12_proc_arena" and env.proc_waypoints is not None:
+                cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.8, "module": f"wp{i}"} for i, wp in enumerate(env.proc_waypoints)]
             payload = {
                 "state": state_str,
                 "source": "cli",
@@ -631,7 +634,7 @@ def train_ppo(
                 "wp_funnel": funnel,
                 "history": hist_list[-180:],
                 "world": cur_world,
-                "waypoints": _live_wps,
+                "waypoints": cur_wps,
                 "swarm": {
                     "type": "train_swarm",
                     "n": sn,
@@ -662,8 +665,8 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        # Domain-randomize procedural wall holes every 3 updates (2x more layouts for zero-shot generalization)
-        if cfg.level == "level11_vision_holes" and upd > 1 and (upd - 1) % 3 == 0:
+        # Domain-randomize procedural worlds/waypoints every 3 updates for strong zero-shot generalization
+        if cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs
