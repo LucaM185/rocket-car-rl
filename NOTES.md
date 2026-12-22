@@ -101,3 +101,30 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
   - **Result:** **Tie with Random Search — Gemma `0.0%` vs Random `0.0%`** (7.34M total steps per search).
   - **Why:** As shown by Milestone 4 (`level3_flip_v2`), PPO needed ~3.9M steps on a single policy to reach `10.9%` eval SR; with `final_steps = 524k`, neither Gemma nor Random candidates had enough steps per candidate to exit the upright/grounded local optimum (clusters: `128/128` cars stayed at `0° pitch / 0° roll, max_h 0.7 m, 5.5–7.0 m from start`). Overnight runs should raise `short_steps / mid_steps / final_steps` (e.g., `1M -> 2M -> 4M`) now that the pipeline, JSON parsing (`32/32`), unloading, clustering, and reporting are verified end-to-end.
   - **Morning report:** `runs/tune_level3_flip/morning_report.html`.
+
+---
+
+## Post-Milestone Extensions & Measured Results
+
+### Collision Detectors & Thruster Layout (`53147a0`, `b558d85`, `9b74c47`)
+- **Obs layout (`OBS_DIM = 53`):** added 6 per-side hull collision flags (`43..48`: `front, back, left, right, top, bottom`) + master non-wheel hull flag (`49`: `any_hull`) alongside the 4 wheel contacts (`13..16`), plus world pole XYZ (`50..52`). Exposed in `sim.hull_collision`, `sim.hull_collision_t`, replays, live server, and HUD badges.
+- **14-nozzle thruster layout:** `4 back`, `2 front`, `4 lateral (FL/FR/RL/RR at z=±1.78)`, `4 bottom` (`24 kN` front pair + `24 kN` rear pair = `48 kN` ≈ `4.0g` lift). None point out of the roof.
+- **Side-thruster firing check (`runs/level9_pole_chase_jump/best.pt`):** lateral thrusters actively fire — `left (FL/RL)` mean `0.178`, `right (FR/RR)` mean `0.161` (max `1.000`), firing more than rear boost (`0.124`). Boosted visual plume scaling (`visLv = level^0.62`, side length `0.80 -> 1.35`, radius `0.46 -> 0.62`) in `viewer/src/effects/thrusters.ts` so side firings read clearly in replays and live mode.
+
+### Multi-Height Floating Islands (`level9_pole_chase`)
+- 3 floating islands (`LOW 2.7 m`, `MID 5.2 m`, `HIGH 7.7 m` deck tops; goal heights `3.42 / 5.92 / 8.42 m`, floor `0.72 m`), dynamic pole relocations, terminal belly-up fail (`up_y < -0.25` for 25 ticks, `-18.0`), roof contact penalty (`-2.0`), `16×16` forward Fovea Lidar CNN (`40°` FOV, `+10°` pitch up, `120 m` range → `16` features).
+- **Measured runs (`N=1024, T=64`, MPS):**
+  - `level9_pole_chase` (3.93M steps, `27,364 sps`): `best_eval_sr = 2.3%`, `final = 1.6%`, `ret 0.00 -> 101.25`.
+  - `level9_pole_chase_vision` (3.93M steps, `30,463 sps`): `best_eval_sr = 0.0%`, `ret 0.00 -> 98.99`.
+  - `level9_pole_chase_multi` (5.24M steps, `31,240 sps`, parked underneath islands): `best_eval_sr = 18.0%`, `ret 0.00 -> 139.50`.
+  - `level9_pole_chase_jump` (5.24M steps, `29,886 sps`; `4.0g` bottom lift, zero `r_speed` when `|Δy| >= 1.5 m`, `r_vert = 2.8 * delta_vert`, `r_jump` balanced lift shaping, `+20.0` island bonus, 75% island mix): **`best_eval_sr = 87.5%`**, `final = 79.7%`, `ret -77.47 -> +209.16`.
+
+### Procedural Mega-Gauntlet & Dual-CNN Vision (`level10_gauntlet`)
+- `rocket_car/procgen.py`: 8 composable primitives (`flat_run`, `narrow_slalom`, `jump_gap`, `wall_hole`, `side_wall_bank`, `ceiling_tunnel`, `curved_ramp`, `elevated_finish`). Gemma 4 E2B produced 4 recipes saved to `runs/gauntlet/gemma_recipes.json` (2/4 valid JSON, 2 random fallbacks); index `0` is an 8-module mega-gauntlet (`14` waypoints, `21` boxes, `1` curved arc).
+- **360° peripheral lidar (`48×12 = 576` rays, `~1/3` fovea angular res, `40 m` range):** separate `@njit(parallel=True)` `peri_lidar_kernel` + circular-pad `PeriVisionEncoder` CNN (`16` features). Fused policy input: `53 + 16 + 16 = 85`.
+- **Measured comparison (`level10_gauntlet`, deterministic 64-car eval, `seed=9999`, tracking per-episode peak before auto-reset):**
+  - `runs/level10_gauntlet` (fovea-only, auto-picked `cpu`, `5,242,880` steps / `80` upd, `436.0s`, `669.5 MB` RSS): `12,025 sps` (`t_sim = 87.9s` [`1.10s/upd`], `t_inf = 36.4s`, `t_upd = 287.3s` [`3.59s/upd`]); `ret = +142.36` at upd 60 / `+192.44` at upd 80; **`peak_wp mean = 4.61/13`, `max = 13/13`** (`peak_z mean = 65.7 m`, `max = 155.4 m`; `WP0: 100%, WP1-3: 95.3%, WP4: 59.4%, WP5: 53.1%, WP6: 45.3%, WP7: 6.2%, WP8: 3.1%, WP9-13: 1.6%`).
+  - `runs/level10_gauntlet_peri` (fovea + 360° peripheral dual-CNN, forced `mps`, `3,932,160` steps / `60` upd, `359.6s`, `700.9 MB` RSS): `10,936 sps` (`t_sim = 165.5s` [`2.76s/upd`], `t_inf = 33.3s`, `t_upd = 118.1s` [`1.97s/upd`]); `ret = +112.84` at upd 60; **`peak_wp mean = 4.02/13`, `max = 6/13`** (`peak_z mean = 59.9 m`, `max = 79.4 m`; `WP0-2: 100%, WP3: 98.4%, WP4: 71.9%, WP5: 26.6%, WP6: 4.7%`).
+  - **Eval note:** reading `env.state.max_wp_idx` after the loop had missed peaks because finished cars auto-reset to `0` (`end_z ≈ 2.0–3.2 m`); tracking `np.maximum` per step captured true peak progress.
+  - **Profile & accuracy takeaway:** `peri_lidar_kernel` (576 extra rays × 21 boxes + 1 arc) made simulation **2.5× slower per update**, while forcing `--device mps` cut PPO update time **1.8×** (`3.59s -> 1.97s/upd`) even with the second CNN. Dual-CNN **outperformed** fovea-only through the early tight sections (`narrow_slalom` `100%` vs `95.3%`, `jump_gap` island `71.9%` vs `59.4%`), but trailed past `wall_hole` (`26.6%` vs `53.1%`) with 25% fewer training steps (`3.93M` vs `5.24M`).
+- **Live viewer check (`viewer/screenshots/gauntlet_dual_lidar.png`):** Playwright verified `http://127.0.0.1:5173/?live=1` with `0` console/page errors — 8-module mega-gauntlet, both `16×16` Fovea and `48×12` 360° Peripheral heatmaps, collision badges, and active lateral thruster bars (`Right: 0.38`) rendered cleanly.
