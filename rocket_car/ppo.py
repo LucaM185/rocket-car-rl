@@ -89,29 +89,44 @@ class RunningObsNorm:
 
 
 class VisionEncoder(nn.Module):
-    """Tiny 2D CNN encoding the 16x16 forward long-range laser grid into 16 compact features."""
+    """2D CNN encoding the 16x16 forward long-range laser grid into compact spatial features.
 
-    def __init__(self, feat_dim: int = VISION_FEAT_DIM) -> None:
+    When `coord_conv=True`, appends normalized (u, v) pixel coordinates [-1, 1] so filters
+    directly know WHERE (left/right, up/down) every wall hole opening sits in the 16x16 fovea!
+    """
+
+    def __init__(self, feat_dim: int = VISION_FEAT_DIM, coord_conv: bool = False) -> None:
         super().__init__()
+        self.coord_conv = bool(coord_conv)
+        in_ch = 3 if self.coord_conv else 1
+        c1, c2 = (16, 32) if self.coord_conv else (8, 16)
         self.net = nn.Sequential(
-            nn.Conv2d(1, 8, kernel_size=3, stride=2, padding=1),   # -> [B, 8, 8, 8]
+            nn.Conv2d(in_ch, c1, kernel_size=3, stride=2, padding=1),   # -> [B, c1, 8, 8]
             nn.ReLU(),
-            nn.Conv2d(8, 16, kernel_size=3, stride=2, padding=1),  # -> [B, 16, 4, 4]
+            nn.Conv2d(c1, c2, kernel_size=3, stride=2, padding=1),      # -> [B, c2, 4, 4]
             nn.ReLU(),
-            nn.Flatten(),                                           # -> [B, 256]
-            nn.Linear(16 * 4 * 4, feat_dim),
+            nn.Flatten(),                                                # -> [B, c2*16]
+            nn.Linear(c2 * 4 * 4, feat_dim),
             nn.Tanh(),
         )
+        if self.coord_conv:
+            ys = torch.linspace(-1.0, 1.0, LIDAR_GRID)
+            xs = torch.linspace(-1.0, 1.0, LIDAR_GRID)
+            yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+            self.register_buffer("uv_grid", torch.stack([xx, yy], dim=0).unsqueeze(0), persistent=False)
         for m in self.net.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.orthogonal_(m.weight, gain=1.41421356)
                 nn.init.zeros_(m.bias)
             elif isinstance(m, nn.Linear):
-                nn.init.orthogonal_(m.weight, gain=0.5)
+                nn.init.orthogonal_(m.weight, gain=0.8 if self.coord_conv else 0.5)
                 nn.init.zeros_(m.bias)
 
     def forward(self, lidar: torch.Tensor) -> torch.Tensor:
         x = lidar.view(-1, 1, LIDAR_GRID, LIDAR_GRID)
+        if self.coord_conv:
+            uv = self.uv_grid.expand(x.shape[0], -1, -1, -1).to(dtype=x.dtype, device=x.device)
+            x = torch.cat([x, uv], dim=1)
         return self.net(x)
 
 
@@ -159,13 +174,17 @@ class ActorCritic(nn.Module):
         vision_dim: int = VISION_FEAT_DIM,
         use_peri: bool = True,
         peri_dim: int = PERI_FEAT_DIM,
+        coord_conv: bool = False,
+        vision_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.use_vision = bool(use_vision)
         self.use_peri = bool(use_peri)
         self.vision_dim = int(vision_dim) if self.use_vision else 0
         self.peri_dim = int(peri_dim) if self.use_peri else 0
-        self.vision = VisionEncoder(vision_dim) if self.use_vision else None
+        self.coord_conv = bool(coord_conv)
+        self.vision_scale = float(vision_scale)
+        self.vision = VisionEncoder(vision_dim, coord_conv=self.coord_conv) if self.use_vision else None
         self.peri = PeriVisionEncoder(peri_dim) if self.use_peri else None
         in_dim = obs_dim + self.vision_dim + self.peri_dim
 
@@ -203,12 +222,14 @@ class ActorCritic(nn.Module):
             if lidar is None:
                 parts.append(torch.zeros(obs.shape[0], self.vision_dim, device=obs.device, dtype=obs.dtype))
             else:
-                parts.append(self.vision(lidar))
+                vf = self.vision(lidar)
+                parts.append(vf * self.vision_scale if self.vision_scale != 1.0 else vf)
         if self.use_peri and self.peri is not None:
             if peri is None:
                 parts.append(torch.zeros(obs.shape[0], self.peri_dim, device=obs.device, dtype=obs.dtype))
             else:
-                parts.append(self.peri(peri))
+                pf = self.peri(peri)
+                parts.append(pf * self.vision_scale if self.vision_scale != 1.0 else pf)
         return torch.cat(parts, dim=-1) if len(parts) > 1 else obs
 
     def value(self, obs: torch.Tensor, lidar: torch.Tensor | None = None, peri: torch.Tensor | None = None) -> torch.Tensor:
@@ -278,6 +299,10 @@ class PPOConfig:
     device: str = "auto"  # "auto" benchmarks CPU vs MPS
     use_vision: bool = True
     use_peri: bool = True
+    vision_dim: int = VISION_FEAT_DIM
+    peri_dim: int = PERI_FEAT_DIM
+    coord_conv: bool = False
+    vision_scale: float = 1.0
 
 
 def benchmark_devices(obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM, batch_inf: int = 512, batch_upd: int = 2048) -> dict[str, Any]:
@@ -427,13 +452,30 @@ def save_checkpoint(
 def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
     ckpt = torch.load(path, map_location=device, weights_only=False)
     raw_cfg = dict(ckpt["config"])
-    has_vision = any(k.startswith("vision.") for k in ckpt["model_state"].keys())
-    has_peri = any(k.startswith("peri.") for k in ckpt["model_state"].keys())
+    sd = ckpt["model_state"]
+    has_vision = any(k.startswith("vision.") for k in sd.keys())
+    has_peri = any(k.startswith("peri.") for k in sd.keys())
     raw_cfg["use_vision"] = has_vision
     raw_cfg["use_peri"] = has_peri
+    if has_vision and "vision.net.0.weight" in sd:
+        raw_cfg["coord_conv"] = int(sd["vision.net.0.weight"].shape[1]) == 3
+    if has_vision and "vision.net.5.weight" in sd:
+        raw_cfg["vision_dim"] = int(sd["vision.net.5.weight"].shape[0])
+    if has_peri and "peri.head.1.weight" in sd:
+        raw_cfg["peri_dim"] = int(sd["peri.head.1.weight"].shape[0])
     cfg = PPOConfig(**raw_cfg)
-    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=has_vision, use_peri=has_peri).to(device)
-    model.load_state_dict(ckpt["model_state"])
+    model = ActorCritic(
+        OBS_DIM,
+        ACT_DIM,
+        cfg.hidden_dim,
+        use_vision=has_vision,
+        vision_dim=cfg.vision_dim,
+        use_peri=has_peri,
+        peri_dim=cfg.peri_dim,
+        coord_conv=cfg.coord_conv,
+        vision_scale=cfg.vision_scale,
+    ).to(device)
+    model.load_state_dict(sd)
     obs_norm = RunningObsNorm(OBS_DIM)
     obs_norm.load_state_dict(ckpt["obs_norm"])
     return model, obs_norm, cfg, ckpt
@@ -484,7 +526,23 @@ def train_ppo(
         reward_weights=reward_weights,
         recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
     )
-    model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=cfg.use_vision, use_peri=cfg.use_peri).to(device)
+    # Auto-enable CoordConv + heavy vision weighting for pure-vision random-hole navigation when training fresh
+    if cfg.level == "level11_vision_holes" and resume_from is None and not cfg.coord_conv:
+        cfg.coord_conv = True
+        cfg.vision_dim = 32
+        cfg.peri_dim = 24
+        cfg.vision_scale = 2.2
+    model = ActorCritic(
+        OBS_DIM,
+        ACT_DIM,
+        cfg.hidden_dim,
+        use_vision=cfg.use_vision,
+        vision_dim=cfg.vision_dim,
+        use_peri=cfg.use_peri,
+        peri_dim=cfg.peri_dim,
+        coord_conv=cfg.coord_conv,
+        vision_scale=cfg.vision_scale,
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     obs_norm = RunningObsNorm(OBS_DIM)
     if resume_from is not None and resume_from.exists():

@@ -1450,8 +1450,9 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
 
     r_prog = wt["w_progress"] * delta_prog
-    r_speed = wt.get("w_speed", 0.14) * approach_spd * (1.0 - wall_hit)
-    r_gate = wt["w_gate"] * newly_cleared
+    r_speed = wt.get("w_speed", 0.25) * approach_spd * (1.0 - wall_hit)
+    gate_spd_bonus = 15.0 * np.clip(vel[:, 2] / 18.0, 0.0, 1.0).astype(np.float32)
+    r_gate = (wt["w_gate"] + gate_spd_bonus) * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
     r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.5 * hard_crash)
     r_scrape = -wt["w_scrape"] * any_hull - 2.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
@@ -1462,8 +1463,8 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     )
     time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
     r_succ = (
-        (wt["w_success"] + 100.0 * time_rem) * finished.astype(np.float32)
-        + 50.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+        (wt["w_success"] + 300.0 * time_rem) * finished.astype(np.float32)
+        + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
     )
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(delta_prog, -wt["w_time"])
@@ -1608,16 +1609,16 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         objective_text="Use Fovea + 360° Lidar vision to locate and fly cleanly through 6 procedurally randomized wall holes in an enclosed corridor without hitting walls.",
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.5, "Privileged potential-based progress toward next random hole (obs stays vision-only)"),
-            "w_speed": WeightBound(0.0, 0.5, 0.14, "Approach-speed reward toward next random hole"),
-            "w_gate": WeightBound(5.0, 60.0, 30.0, "Bonus per random wall hole cleared"),
+            "w_speed": WeightBound(0.0, 0.8, 0.25, "Strong approach-speed reward toward next random hole"),
+            "w_gate": WeightBound(5.0, 80.0, 45.0, "High bonus per random wall hole cleared (+ speed bonus)"),
             "w_wall_hit": WeightBound(0.0, 10.0, 0.60, "Per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 20.0, 2.5, "High-speed wall impact crash penalty"),
             "w_scrape": WeightBound(0.0, 2.0, 0.15, "Hull scraping penalty"),
             "w_stuck": WeightBound(0.0, 8.0, 1.8, "Strong penalty for thrusting with near-zero acceleration (wedged/stuck)"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
-            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal bonus (+ up to +100 speed bonus)"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Large full-path finish bonus (+ up to +300 speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
-            "w_time": WeightBound(0.0, 0.15, 0.05, "Per-step time cost (rewards faster completion)"),
+            "w_time": WeightBound(0.0, 0.20, 0.08, "Strong per-step time cost (rewards blasting through fast)"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
         },
         build_world=_build_level11,
