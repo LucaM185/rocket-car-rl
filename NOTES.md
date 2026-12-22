@@ -140,3 +140,17 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
   - **Measured eval (`64` cars, `seed=9999`, peak before reset):** `mean up_y = 0.999`, `time below deck = 0.00%`, **`WP0–2: 100.0%`**, **`peak_wp mean = 2.00/13, max = 2/13`** (`peak_z = 39.5 m`), `ret -221.81 → +53.13 (upd 60) / +40.98 (upd 80)`.
   - **Under-platform recovery test (`32` cars spawned at `y = -1.8 m` off platform edge):** **`32/32 (100.0%)`** climbed back above `y > 0.3 m` within 5 s.
   - **Trade-off note:** strong tilt/scrape penalties eliminated flipping and wedging completely (`up_y = 0.999`), but made the policy overly cautious at `jump_gap` (vs `max 6/13` for `peri` and `max 13/13` for fovea-only). Live reward-weight sliders in the Web UI let you relax `w_flip`/`w_scrape` or boost `w_progress`/`w_stage` mid-run to push past `WP2`.
+
+### Separated Training Studio & Multi-Stage Curriculum Breakthrough (`15ab9ff`, `level10_gauntlet_master`)
+- **Two-page split:** pure 3D Playground (`index.html?live=1`, with `Train UI ↗` link) completely separated from dedicated full-screen **Training Studio** (`train.html`: Top-Down + Side-Elevation `<canvas>` live swarm maps, all 15 PPO hyperparameters, live reward-weight sliders, 5 SVG curves, reward terms, `WP 0..13` funnel, checkpoints table with `Open in 3D ↗`). Both pages Playwright-verified with `0` errors (`split_playground.png`, `split_train_studio.png`).
+- **Numba concurrency guard (`86fd74d`):** added `_NUMBA_LOCK` in `live_server.py` after catching `workqueue` concurrent access.
+- **`runs/level10_gauntlet_master` (MPS, `7,864,320` steps / `120` upd, `18m22s`, `7,261 sps`):**
+  - Balanced anti-stall rewards (`r_stall = -0.06` when `speed < 1.8`, `w_time = 0.015`, `w_progress = 2.5`, `w_stage = 35`, `w_success = 100`, `w_flip = 0.45` @ `up_y < 0.55`, `w_scrape = 0.03`, `w_below = 0.35`, `r_lift` balanced discovery) + **multi-stage curriculum spawns** (`40%` start `WP0`, `50%` safe anchors across all 8 modules, `10%` under-platform recovery; eval 100% from `WP0`).
+  - **Training curve:** `train_sr 0.0% -> 0.5% (u30) -> 2.0% (u40) -> 7.5% (u50) -> 13.0% (u70) -> 17.0% (u90) -> 29.5% (u120)` · `eval_sr 0.0% -> 1.6% (u110) -> 6.2% (u120)` · `ret -175.46 -> +403.87`.
+  - **64-car deterministic eval from `WP0` (peak before reset):** `FULL FINISH: 3/64 (4.7%)` · `peak_z mean = 88.1 m, max = 167.4 m` · `peak_wp mean = 6.69/13, max = 13/13` · `mean up_y = 0.887` · `time below deck = 0.00%`:
+    - `WP 0–5 (flat_run, narrow_slalom, jump_gap, wall_hole air)`: **`100.0%`**
+    - `WP 6 (wall_hole floor)`: **`95.3%`**
+    - `WP 7 (side_wall_bank wall)`: **`14.1%`** · `WP 8`: **`12.5%`**
+    - `WP 9–13 (ceiling_tunnel, curved_ramp, elevated_finish)`: **`9.4%`** (6/64 reached final island — **6× baseline's 1.6%!**)
+  - **Under-platform recovery test (`32` cars at `y = -1.8 m`):** `13/32 (40.6%)` climbed above `y > 0.3 m` within 5 s.
+  - **Main remaining bottleneck:** `WP 6 -> WP 7` (`95.3% -> 14.1%`, transitioning from `wall_hole` floor up onto the vertical `side_wall_bank` suction wall). Return and SR were still climbing steeply at `upd 120`.
