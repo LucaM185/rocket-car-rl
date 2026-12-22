@@ -23,6 +23,7 @@ export interface DebugFrame {
   vel: [number, number, number];
   angvel: [number, number, number];
   rays: number[]; // 16 normalized distances [0..1]
+  lidar?: number[]; // 16x16=256 forward long-range depth grid [0..1]
   hull_collision?: number[]; // 7 flags: [front, back, left, right, top, bottom, any_hull]
   action: number[]; // 9 continuous actions
   rew: number;

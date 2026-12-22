@@ -105,6 +105,7 @@ export class ManualFlightClient {
             suction_strength?: number;
             suction_normal?: [number, number, number];
             rays?: number[];
+            lidar?: number[];
             action?: number[];
             goal?: [number, number, number];
             reward?: number;
@@ -158,6 +159,7 @@ export class ManualFlightClient {
                 vel,
                 angvel: msg.angvel ?? [0, 0, 0],
                 rays: msg.rays ?? new Array(16).fill(1),
+                lidar: msg.lidar,
                 hull_collision: msg.hull_collision ?? [0, 0, 0, 0, 0, 0, 0],
                 action: msg.action ?? this.computeAction(),
                 rew: msg.reward ?? 0,

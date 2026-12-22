@@ -21,6 +21,7 @@ function rowMajorRot3ToMatrix4(rot: number[], center: [number, number, number]):
 export interface WorldVisuals {
   group: THREE.Group;
   goalGroup: THREE.Group;
+  surfaceMeshes: THREE.Object3D[];
   setGoalPosition: (x: number, y: number, z: number) => void;
   update: (time: number) => void;
   dispose: () => void;
@@ -38,6 +39,7 @@ export interface WorldVisuals {
 export function buildWorldVisuals(world: WorldData): WorldVisuals {
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
+  const surfaceMeshes: THREE.Object3D[] = [];
 
   const slabTex = createSlateSlabTextures();
   const trackTex = createCurvedTrackTextures();
@@ -268,12 +270,15 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     mesh.receiveShadow = true;
     mesh.castShadow = isCeilingSlab || !isFlatSlab;
     bGroup.add(mesh);
+    if (isFlatSlab) {
+      surfaceMeshes.push(mesh);
+    }
 
     addBoxEdgesAndFixtures(bGroup, box, isFlatSlab, isCeilingSlab);
     group.add(bGroup);
 
-    // Thin vertical support posts under elevated ceiling slabs / platforms
-    if (isCeilingSlab) {
+    // Thin vertical support posts under elevated ceiling slabs / platforms (skip floating islands with flags === 1)
+    if (isCeilingSlab && box.flags !== 1) {
       const postHeight = box.center[1] - hy - lowestY;
       if (postHeight > 1.0) {
         const postGeo = new THREE.CylinderGeometry(0.11, 0.13, postHeight, 10);
@@ -642,5 +647,5 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     for (const d of disposables) d.dispose();
   };
 
-  return { group, goalGroup, setGoalPosition, update, dispose };
+  return { group, goalGroup, surfaceMeshes, setGoalPosition, update, dispose };
 }

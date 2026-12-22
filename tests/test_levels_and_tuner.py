@@ -133,3 +133,32 @@ def test_pole_chase_dynamic_relocation_and_obs():
             succ = True
             break
     assert succ, "Expected static eval success after holding stopped at pole"
+
+
+def test_forward_lidar_grid_and_cnn_vision_encoder():
+    """Verify 16x16 forward lidar detects floating island ahead and CNN outputs compact 16-dim features."""
+    from rocket_car.config import LIDAR_DIM, VISION_FEAT_DIM
+    from rocket_car.ppo import VisionEncoder
+
+    env = LevelEnv("level9_pole_chase", num_cars=2, seed=5, dynamic_pole=False)
+    # Place car 0 looking straight toward the floating island (14, 4.7, 14) from (0, 2.0, 14)
+    env.sim.pos[0] = np.array([0.0, 2.0, 14.0], dtype=np.float32)
+    # Yaw +90 deg so body +Z points along +X
+    env.sim.quat[0] = np.array([np.cos(np.pi / 4), 0.0, np.sin(np.pi / 4), 0.0], dtype=np.float32)
+    lidar = env.sim.compute_lidar()
+    assert lidar.shape == (2, LIDAR_DIM)
+    assert env.sim.lidar_t.data_ptr() == env.sim.lidar.ctypes.data
+    assert np.all((lidar >= 0.0) & (lidar <= 1.0))
+    # Should see the floating island edge ~5 m away (much closer than 120 m)
+    assert float(lidar[0].min()) < 0.25, f"Expected lidar to hit floating island ahead, min={lidar[0].min()}"
+
+    # Vision encoder compresses 256 raw depths into 16 compact features feeding ActorCritic
+    enc = VisionEncoder(VISION_FEAT_DIM)
+    feat = enc(torch.from_numpy(lidar))
+    assert feat.shape == (2, VISION_FEAT_DIM)
+    assert torch.all(torch.isfinite(feat))
+
+    net = ActorCritic(OBS_DIM, ACT_DIM, hidden=256, use_vision=True)
+    obs = torch.randn(2, OBS_DIM)
+    act, lp, val = net.act(obs, torch.from_numpy(lidar))
+    assert act.shape == (2, ACT_DIM) and lp.shape == (2,) and val.shape == (2,)

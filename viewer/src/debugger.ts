@@ -221,6 +221,22 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
       ? terms.map(([k, v]) => `<div class="term"><span>${k}</span><span>${v.toFixed(3)}</span></div>`).join("")
       : `<div class="term muted"><span>no per-term breakdown</span><span></span></div>`;
 
+  const lidarHtml = (() => {
+    const l = dbg?.lidar;
+    if (!l || l.length < 256) return "";
+    let cells = "";
+    for (let i = 0; i < 256; i++) {
+      const d = Math.max(0, Math.min(1, l[i]));
+      // Close = bright cyan/white, mid = blue, far/clear = deep slate
+      const hit = 1 - d;
+      const r = Math.round(14 + hit * hit * 210);
+      const g = Math.round(22 + hit * 215);
+      const b = Math.round(36 + hit * 219);
+      cells += `<i style="background:rgb(${r},${g},${b})"></i>`;
+    }
+    return `<div class="tel-section"><label>Forward Lidar 16×16 (40° +10°↑ 120m)</label><div class="lidar-grid">${cells}</div></div>`;
+  })();
+
   return `
     <div class="tel-grid">
       <div class="tel-kv"><label>Speed</label><b>${car.speed.toFixed(1)} m/s</b></div>
@@ -230,6 +246,7 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
     </div>
     <div class="tel-section"><label>Wheel Contact</label><div class="wc-row">${wcDots}</div></div>
     <div class="tel-section"><label>Hull Collision (excl. wheels)</label><div class="wc-row hc-row">${hcDots}</div></div>
+    ${lidarHtml}
     <div class="tel-section"><label>Thrusters</label>${thrBars}</div>
     <div class="tel-section"><label>Action [9]</label><code class="act-code">${actStr}</code></div>
     <div class="tel-section"><label>Reward Terms</label>${termsHtml}</div>

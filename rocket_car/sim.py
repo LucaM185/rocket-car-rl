@@ -7,13 +7,14 @@ import torch
 
 from .config import (
     ACT_DIM,
+    LIDAR_DIM,
     NUM_COLLISION_SENSORS,
     NUM_THRUSTERS,
     NUM_WHEELS,
     OBS_DIM,
     SimConfig,
 )
-from .kernels import reset_all_kernel, seed_rng_kernel, step_kernel
+from .kernels import lidar_kernel, reset_all_kernel, seed_rng_kernel, step_kernel
 from .world import WorldGeometry
 
 
@@ -27,12 +28,14 @@ class RocketCarSim:
         config: SimConfig | None = None,
         seed: int = 42,
         auto_reset: bool = True,
+        enable_lidar: bool = True,
     ) -> None:
         self.num_cars = int(num_cars)
         self.config = config if config is not None else SimConfig()
         self.world = world if world is not None else WorldGeometry.flat_platform()
         self.seed = int(seed)
         self.auto_reset = bool(auto_reset)
+        self.enable_lidar = bool(enable_lidar)
 
         # Compile static world and config arrays (all contiguous float32)
         self._geom = self.world.compile()
@@ -43,6 +46,7 @@ class RocketCarSim:
         self._thruster_dir = np.ascontiguousarray(self.config.thruster_dir, dtype=np.float32)
         self._thruster_force = np.ascontiguousarray(self.config.thruster_force, dtype=np.float32)
         self._obs_ray_dirs = np.ascontiguousarray(self.config.obs_ray_dirs, dtype=np.float32)
+        self._lidar_ray_dirs = np.ascontiguousarray(self.config.lidar_ray_dirs, dtype=np.float32)
 
         n = self.num_cars
 
@@ -71,6 +75,7 @@ class RocketCarSim:
 
         # In-place RL output buffers
         self.obs = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.lidar = np.ones((n, LIDAR_DIM), dtype=np.float32)
         self.car_goals = np.tile(np.array(self.config.goal_pos, dtype=np.float32), (n, 1))
         self.rew = np.zeros((n,), dtype=np.float32)
         self.terminated = np.zeros((n,), dtype=np.bool_)
@@ -86,6 +91,7 @@ class RocketCarSim:
         self.done_t = torch.from_numpy(self.done)
         self.hull_collision_t = torch.from_numpy(self.hull_collision)
         self.car_goals_t = torch.from_numpy(self.car_goals)
+        self.lidar_t = torch.from_numpy(self.lidar)
 
         self.reset(seed=self.seed)
 
@@ -115,6 +121,24 @@ class RocketCarSim:
         self.obs[:, 50] = np.clip(g[:, 0] * np.float32(1.0 / 30.0), -2.0, 2.0)
         self.obs[:, 51] = np.clip(g[:, 1] * np.float32(1.0 / 20.0), -2.0, 2.0)
         self.obs[:, 52] = np.clip(g[:, 2] * np.float32(1.0 / 30.0), -2.0, 2.0)
+
+    def compute_lidar(self) -> np.ndarray:
+        """Cast the 16x16 forward long-range laser grid into self.lidar [N, 256]."""
+        lidar_kernel(
+            self.pos,
+            self.quat,
+            self._lidar_ray_dirs,
+            np.float32(self.config.lidar_max_dist),
+            self._geom["box_center"],
+            self._geom["box_half"],
+            self._geom["box_rot"],
+            self._geom["arc_center"],
+            self._geom["arc_rot"],
+            self._geom["arc_params"],
+            self._geom["arc_bsphere"],
+            self.lidar,
+        )
+        return self.lidar
 
     def reset(self, seed: int | None = None) -> np.ndarray:
         """Reset all N cars deterministically in parallel."""
@@ -153,6 +177,8 @@ class RocketCarSim:
             self._geom["arc_bsphere"],
         )
         self.sync_pole_obs()
+        if self.enable_lidar:
+            self.compute_lidar()
         return self.obs
 
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -204,6 +230,8 @@ class RocketCarSim:
             self._geom["arc_bsphere"],
         )
         self.sync_pole_obs()
+        if self.enable_lidar:
+            self.compute_lidar()
         return self.obs, self.rew, self.terminated, self.truncated
 
     def step_torch(

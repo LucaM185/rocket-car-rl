@@ -170,17 +170,18 @@ function buildPlaceholderBodyParts(detail: "high" | "med" | "low"): MaterialPart
     }
   }
 
-  // Thruster nozzle carbon housings at all 14 exterior nozzle positions:
-  // 4 back, 2 front, 4 left edge pointing back, 4 right edge pointing back
+  // Thruster nozzle carbon housings at all 14 positions:
+  // 4 back, 2 front, 4 lateral (FL, FR, RL, RR), 4 bottom
   const cylSegs = detail === "high" ? 16 : detail === "med" ? 10 : 8;
   const upAxis = new THREE.Vector3(0, 1, 0);
   for (const n of VIEWER_CONFIG.car.thrusterNozzles) {
     if (!n.exterior) continue;
     const isRear = n.group === 0;
     const isFront = n.group === 1;
-    const rTip = isRear ? 0.088 : isFront ? 0.056 : 0.044;
+    const isBottom = n.group === 4 || n.group === 5;
+    const rTip = isRear ? 0.088 : isBottom ? 0.072 : isFront ? 0.056 : 0.048;
     const rBase = rTip * 1.24;
-    const len = isRear ? 0.14 : isFront ? 0.10 : 0.13;
+    const len = isRear ? 0.14 : isBottom ? 0.10 : isFront ? 0.10 : 0.11;
     const nozzle = new THREE.CylinderGeometry(rTip, rBase, len, cylSegs);
     const dir = new THREE.Vector3(n.exhaustDir[0], n.exhaustDir[1], n.exhaustDir[2]).normalize();
     const q = new THREE.Quaternion().setFromUnitVectors(upAxis, dir);

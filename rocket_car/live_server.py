@@ -104,9 +104,15 @@ async def run_server(
                         sim.car_goals[0, :] = np.array([px, py, pz], dtype=np.float32)
                         sim.sync_pole_obs()
                 elif mtype == "random_pole":
-                    gx = float(rng.uniform(-22.0, 22.0))
-                    gz = float(rng.uniform(-22.0, 22.0))
-                    sim.car_goals[0, :] = np.array([gx, 0.72, gz], dtype=np.float32)
+                    if level == "level9_pole_chase" and rng.random() < 0.45:
+                        gx = float(rng.uniform(7.5, 20.5))
+                        gy = 5.92
+                        gz = float(rng.uniform(7.5, 20.5))
+                    else:
+                        gx = float(rng.uniform(-22.0, 22.0))
+                        gy = 0.72
+                        gz = float(rng.uniform(-22.0, 22.0))
+                    sim.car_goals[0, :] = np.array([gx, gy, gz], dtype=np.float32)
                     sim.sync_pole_obs()
 
         recv_task = asyncio.create_task(recv_loop())
@@ -117,7 +123,8 @@ async def run_server(
                 if model is not None and obs_norm is not None:
                     with torch.no_grad():
                         norm_o = obs_norm.normalize(sim.obs)
-                        act_t, _, _ = model.act(torch.from_numpy(norm_o), deterministic=True)
+                        l_t = torch.from_numpy(sim.lidar) if model.use_vision else None
+                        act_t, _, _ = model.act(torch.from_numpy(norm_o), l_t, deterministic=True)
                         action[0, :] = act_t.numpy()[0]
 
                 sim.step(action)
@@ -135,6 +142,7 @@ async def run_server(
                     "suction_strength": float(sim.suction_strength[0]),
                     "suction_normal": sim.suction_normal[0].tolist(),
                     "rays": sim.obs[0, 27:43].tolist(),
+                    "lidar": [round(float(x), 2) for x in sim.lidar[0]],
                     "action": sim.prev_action[0].tolist(),
                     "goal": sim.car_goals[0].tolist(),
                     "reward": float(sim.rew[0]),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import math
 import numpy as np
 
 
@@ -13,6 +14,9 @@ NUM_WHEELS: int = 4
 NUM_THRUSTERS: int = 6
 NUM_HULL_POINTS: int = 10
 NUM_OBS_RAYS: int = 16
+LIDAR_GRID: int = 16
+LIDAR_DIM: int = LIDAR_GRID * LIDAR_GRID  # 256 forward high-res laser rays
+VISION_FEAT_DIM: int = 16                 # compact CNN features fed into policy MLP
 NUM_COLLISION_SENSORS: int = 7
 COLLISION_SENSOR_NAMES: tuple[str, ...] = (
     "front",
@@ -126,12 +130,12 @@ def _default_thruster_force() -> np.ndarray:
     """Max thrust force (N) per thruster group."""
     return np.array(
         [
-            28000.0,  # rear (main boost, ~2.3g)
-            16000.0,  # front (retro)
-            14000.0,  # left
-            14000.0,  # right
-            15000.0,  # underbody front (combined with rear = 30kN = ~2.5g vertical)
-            15000.0,  # underbody rear
+            28000.0,  # rear (4 back nozzles, ~2.3g)
+            16000.0,  # front (2 front retro nozzles)
+            14000.0,  # left (FL + RL lateral nozzles)
+            14000.0,  # right (FR + RR lateral nozzles)
+            18000.0,  # underbody front pair (combined 36kN = 3.0g vertical lift)
+            18000.0,  # underbody rear pair
         ],
         dtype=np.float32,
     )
@@ -166,6 +170,34 @@ def _default_obs_ray_dirs() -> np.ndarray:
     )
     norms = np.linalg.norm(raw, axis=1, keepdims=True)
     return (raw / norms).astype(np.float32)
+
+
+def _default_lidar_ray_dirs(
+    fov_deg: float = 40.0,
+    pitch_deg: float = 10.0,
+    grid: int = LIDAR_GRID,
+) -> np.ndarray:
+    """16x16 forward laser grid (256 unit vectors in body frame: +X left, +Y up, +Z forward).
+
+    Spans `fov_deg` (default 40 deg => +/-20 deg) horizontally & vertically,
+    pitched upward by `pitch_deg` (default +10 deg => [-10 deg, +30 deg] vertical).
+    Row 0 = top pitch, col 0 = left (+X).
+    """
+    half = 0.5 * math.radians(fov_deg)
+    pitch0 = math.radians(pitch_deg)
+    yaws = np.linspace(half, -half, grid, dtype=np.float32)              # left (+X) -> right (-X)
+    pitches = np.linspace(pitch0 + half, pitch0 - half, grid, dtype=np.float32)  # top -> bottom
+    dirs = np.empty((grid * grid, 3), dtype=np.float32)
+    idx = 0
+    for p in pitches:
+        cp = math.cos(float(p))
+        sp = math.sin(float(p))
+        for y in yaws:
+            dirs[idx, 0] = cp * math.sin(float(y))
+            dirs[idx, 1] = sp
+            dirs[idx, 2] = cp * math.cos(float(y))
+            idx += 1
+    return dirs
 
 
 @dataclass
@@ -209,6 +241,9 @@ class SimConfig:
 
     # Observation rays & normalization
     obs_ray_max_dist: float = 40.0
+    lidar_max_dist: float = 120.0   # 3x standard ray range
+    lidar_fov_deg: float = 40.0     # +/-20 deg around forward
+    lidar_pitch_deg: float = 10.0   # pitched up 10 deg
     fall_y_threshold: float = -15.0
 
     # Spawn & goal defaults
@@ -225,6 +260,7 @@ class SimConfig:
     thruster_dir: np.ndarray = field(default_factory=_default_thruster_dir)
     thruster_force: np.ndarray = field(default_factory=_default_thruster_force)
     obs_ray_dirs: np.ndarray = field(default_factory=_default_obs_ray_dirs)
+    lidar_ray_dirs: np.ndarray = field(default_factory=_default_lidar_ray_dirs)
 
     @property
     def substeps(self) -> int:

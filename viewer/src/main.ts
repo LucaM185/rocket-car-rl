@@ -81,6 +81,7 @@ class RocketCarViewer {
   private readonly pointerNdc = new THREE.Vector2();
   private readonly floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private readonly tmpHit = new THREE.Vector3();
+  private readonly hoverRing: THREE.Mesh;
 
   // UI refs
   private elReplaySelect!: HTMLSelectElement;
@@ -193,6 +194,21 @@ class RocketCarViewer {
 
     this.applyQueryDefaults();
     this.buildHUD();
+
+    // Cursor placement preview ring for placing the pole on floors or the floating island
+    const hrGeo = new THREE.RingGeometry(0.75, 1.05, 32);
+    hrGeo.rotateX(-Math.PI / 2);
+    const hrMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.55, 2.1, 3.0),
+      transparent: true,
+      opacity: 0.78,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      depthWrite: false,
+    });
+    this.hoverRing = new THREE.Mesh(hrGeo, hrMat);
+    this.hoverRing.visible = false;
+    this.scene.add(this.hoverRing);
 
     window.addEventListener("resize", this.onResize);
     window.addEventListener("keydown", this.onHotkey);
@@ -385,6 +401,42 @@ class RocketCarViewer {
     });
     let downX = 0;
     let downY = 0;
+    const pickSurface = (clientX: number, clientY: number): THREE.Vector3 | null => {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      // Raycast real slab/island meshes first so hovering/clicking the floating island lands ON TOP!
+      if (this.worldVisuals && this.worldVisuals.surfaceMeshes.length > 0) {
+        const hits = this.raycaster.intersectObjects(this.worldVisuals.surfaceMeshes, false);
+        if (hits.length > 0) {
+          // Prefer upward-facing top surfaces
+          const topHit = hits.find((h) => h.face && h.face.normal.clone().transformDirection(h.object.matrixWorld).y > 0.5) ?? hits[0];
+          return this.tmpHit.copy(topHit.point);
+        }
+      }
+      if (this.raycaster.ray.intersectPlane(this.floorPlane, this.tmpHit)) {
+        return this.tmpHit;
+      }
+      return null;
+    };
+    this.renderer.domElement.addEventListener("pointermove", (e) => {
+      if (!this.movePoleMode && !e.shiftKey) {
+        this.hoverRing.visible = false;
+        return;
+      }
+      const hit = pickSurface(e.clientX, e.clientY);
+      if (hit) {
+        this.hoverRing.visible = true;
+        this.hoverRing.position.set(
+          Math.max(-28, Math.min(28, hit.x)),
+          hit.y + 0.06,
+          Math.max(-28, Math.min(28, hit.z))
+        );
+      } else {
+        this.hoverRing.visible = false;
+      }
+    });
     this.renderer.domElement.addEventListener("pointerdown", (e) => {
       downX = e.clientX;
       downY = e.clientY;
@@ -397,17 +449,15 @@ class RocketCarViewer {
       if (!this.manualFlightMode) {
         this.toggleManualFlight();
       }
-      const rect = this.renderer.domElement.getBoundingClientRect();
-      this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
-      if (this.raycaster.ray.intersectPlane(this.floorPlane, this.tmpHit)) {
-        const px = Math.max(-28, Math.min(28, this.tmpHit.x));
-        const pz = Math.max(-28, Math.min(28, this.tmpHit.z));
-        this.liveGoal = [px, 0.72, pz];
-        this.worldVisuals?.setGoalPosition(px, 0.72, pz);
+      const hit = pickSurface(e.clientX, e.clientY);
+      if (hit) {
+        const px = Math.max(-28, Math.min(28, hit.x));
+        const py = Math.max(0.72, Math.min(12.0, hit.y + 0.72));
+        const pz = Math.max(-28, Math.min(28, hit.z));
+        this.liveGoal = [px, py, pz];
+        this.worldVisuals?.setGoalPosition(px, py, pz);
         if (this.manualFlightMode) {
-          this.manualFlight.sendSetPole(px, 0.72, pz);
+          this.manualFlight.sendSetPole(px, py, pz);
         }
       }
     });
@@ -480,10 +530,10 @@ class RocketCarViewer {
       this.renderer.domElement.style.cursor = "crosshair";
     }
 
-    // Frame the full live platform cleanly
+    // Frame the full live platform and floating island cleanly
     this.cameraMode = "orbit";
     this.camera.position.set(-28, 22, -26);
-    this.controls.target.set(0, 0.7, 6);
+    this.controls.target.set(5, 2.2, 5);
     this.controls.update();
     this.updateFlightUI();
   }

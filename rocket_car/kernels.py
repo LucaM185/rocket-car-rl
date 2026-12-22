@@ -1546,3 +1546,47 @@ def step_kernel(
         obs[i, 47] = c_top
         obs[i, 48] = c_bot
         obs[i, 49] = c_any
+
+
+@njit(parallel=True, fastmath=FASTMATH, cache=True)
+def lidar_kernel(
+    pos, quat,
+    lidar_ray_dirs, lidar_max_dist,
+    box_center, box_half, box_rot,
+    arc_center, arc_rot, arc_params, arc_bsphere,
+    lidar_out,
+):
+    """Cast 16x16=256 long-range forward laser rays per car into float32[N, 256] in [0, 1].
+
+    Separate parallel kernel so `step_kernel` does not need recompilation.
+    """
+    n = pos.shape[0]
+    n_rays = lidar_ray_dirs.shape[0]
+    inv_max = F1 / lidar_max_dist
+
+    for i in prange(n):
+        px = pos[i, 0]
+        py = pos[i, 1]
+        pz = pos[i, 2]
+        qw = quat[i, 0]
+        qx = quat[i, 1]
+        qy = quat[i, 2]
+        qz = quat[i, 3]
+        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(qw, qx, qy, qz)
+
+        for r_idx in range(n_rays):
+            bdx = lidar_ray_dirs[r_idx, 0]
+            bdy = lidar_ray_dirs[r_idx, 1]
+            bdz = lidar_ray_dirs[r_idx, 2]
+            wdx = r00 * bdx + r01 * bdy + r02 * bdz
+            wdy = r10 * bdx + r11 * bdy + r12 * bdz
+            wdz = r20 * bdx + r21 * bdy + r22 * bdz
+            t, _, _, _ = _raycast_world(
+                px, py, pz, wdx, wdy, wdz, lidar_max_dist,
+                box_center, box_half, box_rot,
+                arc_center, arc_rot, arc_params, arc_bsphere,
+            )
+            if t < lidar_max_dist:
+                lidar_out[i, r_idx] = t * inv_max
+            else:
+                lidar_out[i, r_idx] = F1
