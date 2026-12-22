@@ -32,6 +32,8 @@ class LevelState:
 
     num_cars: int
     prev_dist: np.ndarray = field(init=False)
+    prev_rot_rad: np.ndarray = field(init=False)
+    prev_h_cap: np.ndarray = field(init=False)
     cum_pitch: np.ndarray = field(init=False)
     cum_roll: np.ndarray = field(init=False)
     prev_up_y: np.ndarray = field(init=False)
@@ -50,6 +52,8 @@ class LevelState:
     def __post_init__(self) -> None:
         n = self.num_cars
         self.prev_dist = np.zeros(n, dtype=np.float32)
+        self.prev_rot_rad = np.zeros(n, dtype=np.float32)
+        self.prev_h_cap = np.zeros(n, dtype=np.float32)
         self.cum_pitch = np.zeros(n, dtype=np.float32)
         self.cum_roll = np.zeros(n, dtype=np.float32)
         self.prev_up_y = np.ones(n, dtype=np.float32)
@@ -68,6 +72,8 @@ class LevelState:
             return
         d = np.linalg.norm(pos[mask] - goal[None, :], axis=1).astype(np.float32)
         self.prev_dist[mask] = d
+        self.prev_rot_rad[mask] = 0.0
+        self.prev_h_cap[mask] = 0.0
         self.cum_pitch[mask] = 0.0
         self.cum_roll[mask] = 0.0
         self.prev_up_y[mask] = 1.0
@@ -415,6 +421,7 @@ def _rew_level2(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     delta_dist = env.state.prev_dist - dist
     env.state.prev_dist = dist
 
+    # Capped potential-based height shaping before wall (no flying off forever)
     wall_h = 1.6 + 2.6 * env.difficulty
     over_wall = (pre_pos[:, 2] < 16.0) & (pos[:, 2] >= 16.0) & (pos[:, 1] > wall_h + 0.3)
     env.state.passed_gate |= over_wall
@@ -424,17 +431,20 @@ def _rew_level2(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     success = (env.state.stable_land_steps >= 10) & (pos[:, 2] > 20.0) & (~fell_mask)
     fail = np.zeros_like(success)
 
-    # Capped height bonus only before passing wall (prevents flying off forever)
-    height_cap = np.minimum(pos[:, 1], wall_h + 2.5)
+    up_y = _body_up_y(env.sim.quat)
+    h_cap = np.minimum(np.maximum(0.0, pos[:, 1] - 0.7), wall_h + 1.8)
+    d_h = h_cap - env.state.prev_h_cap
+    env.state.prev_h_cap = h_cap
     before_wall = (~env.state.passed_gate).astype(np.float32)
     r_prog = wt["w_progress"] * delta_dist
-    r_height = wt["w_height"] * height_cap * before_wall * 0.02
+    r_height = wt["w_height"] * d_h * before_wall
     r_gate = wt["w_gate"] * over_wall.astype(np.float32)
+    r_upright = 0.05 * np.maximum(0.0, up_y) * env.state.passed_gate.astype(np.float32)
     r_succ = wt["w_success"] * success.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
-    rew = r_prog + r_height + r_gate + r_succ + r_fall + r_time
-    terms = {"progress": r_prog, "height": r_height, "gate": r_gate, "success": r_succ, "fall": r_fall, "time": r_time}
+    rew = r_prog + r_height + r_gate + r_upright + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "height": r_height, "gate": r_gate, "upright": r_upright, "success": r_succ, "fall": r_fall, "time": r_time}
     return rew, terms, success, fail
 
 
@@ -476,17 +486,26 @@ def _rew_level3(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     success = (env.state.stable_land_steps >= 12) & (~fell_mask)
     fail = np.zeros_like(success)
 
-    # Progress toward 2*pi rotation (capped at 2*pi so spinning forever doesn't farm reward)
-    prev_rot = np.minimum(rot_rad - np.maximum(np.abs(ang[:, 0]), np.abs(ang[:, 2])) * dt, 2.0 * math.pi)
+    # Potential-based flip rotation progress (strictly capped at 2*pi, zero farming!)
     cur_rot = np.minimum(rot_rad, 2.0 * math.pi)
-    d_rot = np.maximum(0.0, cur_rot - np.maximum(0.0, prev_rot))
+    d_rot = np.maximum(0.0, cur_rot - env.state.prev_rot_rad)
+    env.state.prev_rot_rad = np.maximum(env.state.prev_rot_rad, cur_rot)
 
-    # Capped height bonus while airborne & before completing flip
-    h_cap = np.minimum(np.maximum(0.0, pos[:, 1] - 0.8), 6.0)
-    r_height = wt["w_height"] * h_cap * (~flipped_enough).astype(np.float32) * 0.04
+    # Potential-based takeoff height (capped at 4.5 m, only before flip completes; penalize soaring too high)
+    h_cap = np.minimum(np.maximum(0.0, pos[:, 1] - 0.72), 4.5)
+    d_h = h_cap - env.state.prev_h_cap
+    env.state.prev_h_cap = h_cap
+    too_high = np.maximum(0.0, pos[:, 1] - 7.0)
+
+    # Reward returning down & upright near start after completing flip
+    post_flip = flipped_enough.astype(np.float32)
+    near_floor = (pos[:, 1] < 2.2).astype(np.float32)
+    r_height = wt["w_height"] * d_h * (~flipped_enough).astype(np.float32) - 0.05 * too_high
     r_rot = wt["w_rot"] * d_rot
-    r_upright = wt["w_upright"] * np.maximum(0.0, up_y) * flipped_enough.astype(np.float32) * 0.15
-    r_near = -wt["w_dist"] * dist_start * 0.02
+    r_upright = wt["w_upright"] * np.maximum(0.0, up_y) * post_flip * (0.04 + 0.16 * near_floor)
+    # Pull back toward start & down to floor after flip completes
+    d_goal = np.linalg.norm(pos - env.state.start_pos, axis=1).astype(np.float32)
+    r_near = -wt["w_dist"] * d_goal * (0.01 + 0.03 * post_flip)
     r_succ = wt["w_success"] * success.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist_start, -wt["w_time"])
@@ -609,7 +628,7 @@ def _rew_level5(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     fail = np.zeros_like(success)
 
     r_prog = wt["w_progress"] * delta_dist
-    r_roll = wt["w_roll"] * right_y * (~env.state.passed_gate).astype(np.float32) * (pos[:, 2] > 8.0).astype(np.float32) * 0.15
+    r_roll = wt["w_roll"] * right_y * (~env.state.passed_gate).astype(np.float32) * (pos[:, 1] > 2.2).astype(np.float32) * (pos[:, 2] > 10.0).astype(np.float32) * 0.08
     r_gate = wt["w_gate"] * in_slit.astype(np.float32)
     r_succ = wt["w_success"] * success.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
@@ -691,7 +710,7 @@ def _rew_level7(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     fail = np.zeros_like(success)
 
     r_prog = wt["w_progress"] * delta_dist
-    r_slot = wt["w_slot"] * in_slot.astype(np.float32) * 0.25
+    r_slot = wt["w_slot"] * in_slot.astype(np.float32) * 0.03 * (~parked).astype(np.float32)
     r_succ = wt["w_success"] * success.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
