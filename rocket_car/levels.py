@@ -53,6 +53,7 @@ class LevelState:
     relocate_after: np.ndarray = field(init=False)
     post_reach_delay: np.ndarray = field(init=False)
     inverted_steps: np.ndarray = field(init=False)
+    stuck_steps: np.ndarray = field(init=False)
     prev_vert_err: np.ndarray = field(init=False)
     wp_idx: np.ndarray = field(init=False)
     max_wp_idx: np.ndarray = field(init=False)
@@ -82,6 +83,7 @@ class LevelState:
         self.relocate_after = np.full(n, 140, dtype=np.int32)
         self.post_reach_delay = np.full(n, -1, dtype=np.int32)
         self.inverted_steps = np.zeros(n, dtype=np.int32)
+        self.stuck_steps = np.zeros(n, dtype=np.int32)
         self.prev_vert_err = np.zeros(n, dtype=np.float32)
         self.wp_idx = np.zeros(n, dtype=np.int32)
         self.max_wp_idx = np.zeros(n, dtype=np.int32)
@@ -110,6 +112,7 @@ class LevelState:
         self.pole_timer[mask] = 0
         self.post_reach_delay[mask] = -1
         self.inverted_steps[mask] = 0
+        self.stuck_steps[mask] = 0
         self.prev_vert_err[mask] = 0.0
         self.wp_idx[mask] = 0
         self.max_wp_idx[mask] = 0
@@ -1216,32 +1219,49 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_scrape = -wt.get("w_scrape", 0.80) * any_hull * non_stunt - 8.0 * roof_hit * non_stunt - 4.0 * roof_hit * is_stunt_surface.astype(np.float32) - 16.0 * belly_fail.astype(np.float32)
     r_wall = -wt.get("w_wall_hit", 4.00) * wall_hit * non_stunt - 1.5 * env.sim.hull_collision[:, 0] * is_stunt_surface.astype(np.float32)
     r_crash = -wt.get("w_crash", 14.0) * (0.35 * speed_drop * any_hull + 2.0 * hard_crash) * non_stunt
-    # Anti-parking penalty so cars never stall politely behind a slalom divider!
-    stalled = (speed < 1.8) & (~finished) & (~is_stunt_surface)
-    r_stall = -0.06 * stalled.astype(np.float32)
+    # Speed reward: approach velocity toward active waypoint (only when not scraping a wall) + fast-finish bonus
+    dir_goal = diff / (dist[:, None] + 1e-4)
+    approach_spd = np.clip(np.sum(vel * dir_goal, axis=1), 0.0, 35.0).astype(np.float32)
+    r_speed = wt.get("w_speed", 0.12) * approach_spd * (1.0 - wall_hit) * non_stunt
+    # Physics-based stuck detector: high commanded thrust/throttle vs near-zero speed & acceleration
+    total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
+    accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished) & (~is_stunt_surface)
+    idle_stall = (speed < 1.5) & (~finished) & (~is_stunt_surface)
+    is_stuck = thrust_stuck | idle_stall
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+    r_stall = (
+        -wt.get("w_stuck", 1.8) * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
+        - 0.20 * idle_stall.astype(np.float32)
+    )
     # Balanced lift discovery when the next waypoint is above (jump_gap, wall_hole, curved_ramp, finish island)
     need_lift = (goals[:, 1] > pos[:, 1] + 0.8).astype(np.float32)
     r_lift = 0.06 * lift_thr_min * need_lift * non_stunt * np.maximum(0.0, up_y)
     # Clear negative reward for being below the platform + strong balanced lift recovery back up
     r_below = -wt.get("w_below", 0.35) * below_flag - 0.15 * depth_below
     r_recover = (2.5 * delta_y + 0.12 * lift_thr_min * np.maximum(0.0, up_y)) * below_flag
-    r_succ = wt["w_success"] * finished.astype(np.float32) + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
+    r_succ = (
+        (wt["w_success"] + 100.0 * time_rem) * finished.astype(np.float32)
+        + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    )
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_wall + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_speed + r_flip + r_scrape + r_wall + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
         "stage": r_stage,
         "suction": r_suction,
         "straight": r_straight,
+        "speed": r_speed,
         "flip_pen": r_flip,
         "scrape_pen": r_scrape,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
-        "stall_pen": r_stall,
+        "stuck_pen": r_stall,
         "lift": r_lift,
         "below_pen": r_below,
         "recover": r_recover,
@@ -1385,18 +1405,21 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
 
     # Privileged-reward / Pure-vision-obs shaping:
     # Policy NEVER receives (hole_x, hole_y) in obs (goal stays fixed at (0, 2.5, 142)),
-    # but reward shapes potential-based 3D distance to the next random hole so the Dual-CNN
-    # learns to decode hole (x, y) purely from Fovea 16x16 + Peripheral 48x12 Lidar!
+    # but reward shapes potential-based 3D distance + approach speed to the next random hole!
     if env.vision_holes is not None:
         targets = np.vstack([env.vision_holes, np.array([[0.0, 2.5, 142.0]], dtype=np.float32)])
         t_idx = np.clip(env.state.wp_idx, 0, len(VISION_HOLE_WALL_ZS))
         active_t = targets[t_idx]
-        hole_dist = np.linalg.norm(pos - active_t, axis=1).astype(np.float32)
+        diff_t = active_t - pos
+        hole_dist = np.linalg.norm(diff_t, axis=1).astype(np.float32)
         delta_prog = np.where(newly_cleared > 0.5, 0.0, np.clip(env.state.prev_dist - hole_dist, -5.0, 5.0)).astype(np.float32)
         env.state.prev_dist = hole_dist
+        dir_t = diff_t / (hole_dist[:, None] + 1e-4)
+        approach_spd = np.clip(np.sum(vel * dir_t, axis=1), 0.0, 35.0).astype(np.float32)
     else:
         delta_prog = np.clip(pos[:, 2] - pre_pos[:, 2], -5.0, 5.0).astype(np.float32)
         env.state.prev_dist = np.maximum(0.0, 142.0 - pos[:, 2]).astype(np.float32)
+        approach_spd = np.clip(vel[:, 2], 0.0, 35.0).astype(np.float32)
 
     inverted = up_y < -0.25
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
@@ -1418,27 +1441,44 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Fixed objective: pass all 6 random walls and reach the end zone (z >= 138m)
     finished = (pos[:, 2] >= 138.0) & (~fell_mask) & (~belly_fail)
 
+    # Physics-based stuck detector: high thruster/throttle effort vs near-zero speed & acceleration
+    total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
+    accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished)
+    idle_stall = (speed < 1.5) & (~finished)
+    is_stuck = thrust_stuck | idle_stall
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+
     r_prog = wt["w_progress"] * delta_prog
+    r_speed = wt.get("w_speed", 0.14) * approach_spd * (1.0 - wall_hit)
     r_gate = wt["w_gate"] * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
     r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.5 * hard_crash)
     r_scrape = -wt["w_scrape"] * any_hull - 2.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
-    r_stall = -0.06 * ((speed < 1.8) & (~finished)).astype(np.float32)
-    r_succ = wt["w_success"] * finished.astype(np.float32) + 50.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    r_stuck = (
+        -wt.get("w_stuck", 1.8) * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
+        - 0.20 * idle_stall.astype(np.float32)
+    )
+    time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
+    r_succ = (
+        (wt["w_success"] + 100.0 * time_rem) * finished.astype(np.float32)
+        + 50.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    )
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(delta_prog, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stall + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_speed + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
+        "speed": r_speed,
         "gate": r_gate,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
         "scrape_pen": r_scrape,
         "flip_pen": r_flip,
-        "stall_pen": r_stall,
+        "stuck_pen": r_stuck,
         "success": r_succ,
         "fall": r_fall,
         "time": r_time,
@@ -1545,6 +1585,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         objective_text="Traverse the full procedural multi-step stunt course (slalom walls, jump gap, hole, suction wall, ceiling tunnel, curved ramp, elevated finish island).",
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.5, "Delta-distance progress to active waypoint"),
+            "w_speed": WeightBound(0.0, 0.5, 0.12, "Approach-speed reward toward active waypoint"),
             "w_stage": WeightBound(5.0, 60.0, 35.0, "Bonus per waypoint reached"),
             "w_suction": WeightBound(0.0, 6.0, 2.5, "Suction engagement reward on wall/ceiling sections"),
             "w_flip": WeightBound(0.0, 4.0, 0.45, "Anti-tilt/flip penalty on non-stunt sections"),
@@ -1552,10 +1593,11 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_scrape": WeightBound(0.0, 3.0, 0.80, "Hard hull-scraping penalty on non-stunt sections"),
             "w_wall_hit": WeightBound(0.0, 10.0, 4.00, "Very hard per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 25.0, 14.0, "Very hard wall/obstacle impact crash penalty"),
+            "w_stuck": WeightBound(0.0, 8.0, 1.8, "Strong penalty for thrusting with near-zero acceleration (wedged/stuck)"),
             "w_below": WeightBound(0.0, 2.0, 0.35, "Per-step negative reward for being below platform height"),
-            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal finish bonus"),
+            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal finish bonus (+ up to +100 speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
-            "w_time": WeightBound(0.0, 0.05, 0.015, "Per-step time cost"),
+            "w_time": WeightBound(0.0, 0.15, 0.05, "Per-step time cost (rewards faster completion)"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action cost"),
         },
         build_world=_build_level10,
@@ -1566,14 +1608,16 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         objective_text="Use Fovea + 360° Lidar vision to locate and fly cleanly through 6 procedurally randomized wall holes in an enclosed corridor without hitting walls.",
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.5, "Privileged potential-based progress toward next random hole (obs stays vision-only)"),
+            "w_speed": WeightBound(0.0, 0.5, 0.14, "Approach-speed reward toward next random hole"),
             "w_gate": WeightBound(5.0, 60.0, 30.0, "Bonus per random wall hole cleared"),
             "w_wall_hit": WeightBound(0.0, 10.0, 0.60, "Per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 20.0, 2.5, "High-speed wall impact crash penalty"),
             "w_scrape": WeightBound(0.0, 2.0, 0.15, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 8.0, 1.8, "Strong penalty for thrusting with near-zero acceleration (wedged/stuck)"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
-            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal bonus for clearing all 6 random walls"),
+            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal bonus (+ up to +100 speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
-            "w_time": WeightBound(0.0, 0.05, 0.015, "Per-step time cost"),
+            "w_time": WeightBound(0.0, 0.15, 0.05, "Per-step time cost (rewards faster completion)"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
         },
         build_world=_build_level11,
