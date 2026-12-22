@@ -223,7 +223,7 @@ def evaluate_policy(
     training_time_s: float = 0.0,
 ) -> dict[str, Any]:
     """Evaluate deterministically on fixed evaluation seeds and return success rate + outcome features."""
-    env = LevelEnv(level_name=level_name, num_cars=num_cars, seed=seed, difficulty=difficulty)
+    env = LevelEnv(level_name=level_name, num_cars=num_cars, seed=seed, difficulty=difficulty, dynamic_pole=False)
     max_steps = env.config.max_episode_steps
     done_ever = np.zeros(num_cars, dtype=np.bool_)
     succeeded = np.zeros(num_cars, dtype=np.bool_)

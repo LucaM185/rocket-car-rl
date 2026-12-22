@@ -97,3 +97,39 @@ def test_tuner_json_validation_and_clustering():
     assert len(clusters) == 2
     assert sum(c["count"] for c in clusters) == 3
     assert "pitch" in clusters[0]["summary"]
+
+
+def test_pole_chase_dynamic_relocation_and_obs():
+    """level9_pole_chase exposes pole XYZ in obs[50:53], relocates dynamically during training, and freezes on eval."""
+    # Dynamic training mode
+    env = LevelEnv("level9_pole_chase", num_cars=16, seed=7, dynamic_pole=True)
+    obs0 = env.sim.obs.copy()
+    goals0 = env.sim.car_goals.copy()
+    assert obs0.shape == (16, OBS_DIM)
+    assert np.allclose(obs0[:, 50], goals0[:, 0] / 30.0, atol=1e-4)
+    assert np.allclose(obs0[:, 51], goals0[:, 1] / 20.0, atol=1e-4)
+    assert np.allclose(obs0[:, 52], goals0[:, 2] / 30.0, atol=1e-4)
+
+    zero_a = np.zeros((16, ACT_DIM), dtype=np.float32)
+    relocated = False
+    for _ in range(210):
+        env.step(zero_a)
+        if not np.allclose(env.sim.car_goals, goals0):
+            relocated = True
+            break
+    assert relocated, "Expected at least one pole to relocate dynamically mid-chase"
+    assert np.allclose(env.sim.obs[:, 50], env.sim.car_goals[:, 0] / 30.0, atol=1e-4)
+
+    # Fixed eval mode keeps pole static and succeeds once car stops at pole for 15 ticks
+    env_ev = LevelEnv("level9_pole_chase", num_cars=1, seed=99, dynamic_pole=False)
+    env_ev.sim.car_goals[0] = np.array([0.0, 0.72, 10.0], dtype=np.float32)
+    env_ev.sim.pos[0] = np.array([0.0, 0.72, 10.0], dtype=np.float32)
+    env_ev.sim.vel[0] = 0.0
+    env_ev.sim.sync_pole_obs()
+    succ = False
+    for _ in range(20):
+        _, _, _, _, info = env_ev.step(np.zeros((1, ACT_DIM), dtype=np.float32))
+        if info["success"][0]:
+            succ = True
+            break
+    assert succ, "Expected static eval success after holding stopped at pole"

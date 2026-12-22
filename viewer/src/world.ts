@@ -21,6 +21,7 @@ function rowMajorRot3ToMatrix4(rot: number[], center: [number, number, number]):
 export interface WorldVisuals {
   group: THREE.Group;
   goalGroup: THREE.Group;
+  setGoalPosition: (x: number, y: number, z: number) => void;
   update: (time: number) => void;
   dispose: () => void;
 }
@@ -598,8 +599,33 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
   beacon.position.y = 4.5;
   goalGroup.add(beacon);
 
-  disposables.push(coreGeo, coreMat, haloMat, ringGeo, ringMat, beaconGeo, beaconMat);
+  // Tall glowing pole shaft so target position reads crisply for pole-chase levels
+  const poleShaftGeo = new THREE.CylinderGeometry(0.11, 0.14, 7.5, 16);
+  const poleShaftMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(1.2, 2.4, 3.2),
+    transparent: true,
+    opacity: 0.9,
+    toneMapped: false,
+  });
+  const poleShaft = new THREE.Mesh(poleShaftGeo, poleShaftMat);
+  poleShaft.position.y = 3.0;
+  goalGroup.add(poleShaft);
+
+  const poleCapGeo = new THREE.SphereGeometry(0.28, 16, 16);
+  const poleCapMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(2.4, 3.0, 3.8),
+    toneMapped: false,
+  });
+  const poleCap = new THREE.Mesh(poleCapGeo, poleCapMat);
+  poleCap.position.y = 6.8;
+  goalGroup.add(poleCap);
+
+  disposables.push(coreGeo, coreMat, haloMat, ringGeo, ringMat, beaconGeo, beaconMat, poleShaftGeo, poleShaftMat, poleCapGeo, poleCapMat);
   group.add(goalGroup);
+
+  const setGoalPosition = (x: number, y: number, z: number) => {
+    goalGroup.position.set(x, y, z);
+  };
 
   const update = (time: number) => {
     const pulse = 1 + Math.sin(time * 2.8) * 0.08;
@@ -616,5 +642,5 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     for (const d of disposables) d.dispose();
   };
 
-  return { group, goalGroup, update, dispose };
+  return { group, goalGroup, setGoalPosition, update, dispose };
 }

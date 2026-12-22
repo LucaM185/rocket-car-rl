@@ -7,7 +7,7 @@ import os
 import numpy as np
 
 
-OBS_DIM: int = 50
+OBS_DIM: int = 53  # 0..42 base, 43..49 hull collision sensors, 50..52 world pole xyz
 ACT_DIM: int = 9
 NUM_WHEELS: int = 4
 NUM_THRUSTERS: int = 6

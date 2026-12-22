@@ -1,36 +1,69 @@
-"""Local WebSocket server for manual flight mode (keyboard/gamepad -> RocketCarSim)."""
+"""Local WebSocket server for Manual Flight AND interactive AI Pole Chase mode.
+
+Usage:
+  Manual flight:     uv run python -m rocket_car.live_server
+  Interactive pole:  uv run python -m rocket_car.live_server --level level9_pole_chase --checkpoint runs/level9_pole_chase/best.pt
+"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+from pathlib import Path
 import time
 import numpy as np
+import torch
 
 from .config import ACT_DIM, SimConfig
+from .levels import LEVEL_SPECS
+from .ppo import load_checkpoint
 from .replay import serialize_world
 from .sim import RocketCarSim
 from .world import WorldGeometry
 
 
-async def run_server(host: str, port: int, arena: str) -> None:
+async def run_server(
+    host: str,
+    port: int,
+    arena: str,
+    level: str | None = None,
+    checkpoint: str | None = None,
+) -> None:
     try:
         import websockets
     except ImportError as exc:
         raise SystemExit("Install websockets first: `uv add websockets`") from exc
 
-    world = WorldGeometry.flat_platform() if arena == "flat" else WorldGeometry.standard_arena()
-    cfg = SimConfig(max_episode_steps=999999)
+    model = None
+    obs_norm = None
+    if checkpoint:
+        ckpt_path = Path(checkpoint)
+        model, obs_norm, ckpt_cfg, _ = load_checkpoint(ckpt_path, torch.device("cpu"))
+        model.eval()
+        if level is None:
+            level = ckpt_cfg.level
+        print(f"Loaded policy checkpoint: {ckpt_path} (level={level})")
+
+    if level and level in LEVEL_SPECS:
+        world, cfg = LEVEL_SPECS[level].build_world(0.0)
+        cfg.max_episode_steps = 999999
+    else:
+        world = WorldGeometry.flat_platform() if arena == "flat" else WorldGeometry.standard_arena()
+        cfg = SimConfig(max_episode_steps=999999)
 
     async def handler(ws):
         sim = RocketCarSim(num_cars=1, world=world, config=cfg, seed=42, auto_reset=False)
         action = np.zeros((1, ACT_DIM), dtype=np.float32)
+        rng = np.random.default_rng()
+        mode = "ai" if model is not None else "manual"
 
         await ws.send(
             json.dumps(
                 {
                     "type": "init",
+                    "mode": mode,
+                    "level": level or arena,
                     "world": serialize_world(sim),
                     "obs_ray_dirs": sim.config.obs_ray_dirs.tolist(),
                     "obs_ray_max_dist": float(sim.config.obs_ray_max_dist),
@@ -45,22 +78,48 @@ async def run_server(host: str, port: int, arena: str) -> None:
             nonlocal action
             async for msg in ws:
                 data = json.loads(msg)
-                if data.get("type") == "action":
+                mtype = data.get("type")
+                if mtype in ("action", "control"):
                     arr = data.get("action", [])
-                    if len(arr) == ACT_DIM:
+                    if len(arr) == ACT_DIM and model is None:
                         action[0, :] = np.clip(np.array(arr, dtype=np.float32), -1.0, 1.0)
-                elif data.get("type") == "reset":
+                    if data.get("reset"):
+                        sim.reset()
+                    if data.get("ceiling_test"):
+                        sim.reset()
+                        sim.pos[0, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)
+                        sim.quat[0, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+                elif mtype == "reset":
                     sim.reset()
-                elif data.get("type") == "ceiling_test":
+                elif mtype == "ceiling_test":
                     sim.reset()
                     sim.pos[0, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)
                     sim.quat[0, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+                elif mtype == "set_pole":
+                    pos_arr = data.get("pos", [])
+                    if len(pos_arr) == 3:
+                        px = float(np.clip(pos_arr[0], -28.0, 28.0))
+                        py = float(np.clip(pos_arr[1], 0.3, 12.0))
+                        pz = float(np.clip(pos_arr[2], -28.0, 28.0))
+                        sim.car_goals[0, :] = np.array([px, py, pz], dtype=np.float32)
+                        sim.sync_pole_obs()
+                elif mtype == "random_pole":
+                    gx = float(rng.uniform(-22.0, 22.0))
+                    gz = float(rng.uniform(-22.0, 22.0))
+                    sim.car_goals[0, :] = np.array([gx, 0.72, gz], dtype=np.float32)
+                    sim.sync_pole_obs()
 
         recv_task = asyncio.create_task(recv_loop())
         dt_target = 1.0 / cfg.policy_hz
         try:
             while True:
                 t0 = time.perf_counter()
+                if model is not None and obs_norm is not None:
+                    with torch.no_grad():
+                        norm_o = obs_norm.normalize(sim.obs)
+                        act_t, _, _ = model.act(torch.from_numpy(norm_o), deterministic=True)
+                        action[0, :] = act_t.numpy()[0]
+
                 sim.step(action)
                 pkt = {
                     "type": "state",
@@ -72,11 +131,13 @@ async def run_server(host: str, port: int, arena: str) -> None:
                     "wheel_steer": sim.wheel_steer[0].tolist(),
                     "wheel_contact": sim.wheel_contact[0].tolist(),
                     "hull_collision": sim.hull_collision[0].tolist(),
-                    "thrusters": sim.thruster_level[0].tolist(),
-                    "suction": float(sim.suction_strength[0]),
+                    "thruster_level": sim.thruster_level[0].tolist(),
+                    "suction_strength": float(sim.suction_strength[0]),
                     "suction_normal": sim.suction_normal[0].tolist(),
                     "rays": sim.obs[0, 27:43].tolist(),
-                    "rew": float(sim.rew[0]),
+                    "action": sim.prev_action[0].tolist(),
+                    "goal": sim.car_goals[0].tolist(),
+                    "reward": float(sim.rew[0]),
                     "speed": float(np.linalg.norm(sim.vel[0])),
                 }
                 await ws.send(json.dumps(pkt))
@@ -88,18 +149,20 @@ async def run_server(host: str, port: int, arena: str) -> None:
         finally:
             recv_task.cancel()
 
-    print(f"Live flight WebSocket server listening on ws://{host}:{port} (arena={arena})")
+    print(f"Live WebSocket server listening on ws://{host}:{port} (level={level or arena}, mode={'AI' if model else 'manual'})")
     async with websockets.serve(handler, host, port):
         await asyncio.Future()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Manual flight WebSocket server.")
+    parser = argparse.ArgumentParser(description="Manual flight / interactive AI pole chase WebSocket server.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--arena", choices=["flat", "standard"], default="standard")
+    parser.add_argument("--level", choices=list(LEVEL_SPECS), default=None)
+    parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained .pt policy checkpoint")
     args = parser.parse_args()
-    asyncio.run(run_server(args.host, args.port, args.arena))
+    asyncio.run(run_server(args.host, args.port, args.arena, level=args.level, checkpoint=args.checkpoint))
 
 
 if __name__ == "__main__":

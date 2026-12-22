@@ -46,6 +46,12 @@ class LevelState:
     side_at_gate: np.ndarray = field(init=False)
     start_pos: np.ndarray = field(init=False)
     sim_time: np.ndarray = field(init=False)
+    # Pole-chase dynamic tracking
+    pole_hold_steps: np.ndarray = field(init=False)
+    poles_reached: np.ndarray = field(init=False)
+    pole_timer: np.ndarray = field(init=False)
+    relocate_after: np.ndarray = field(init=False)
+    post_reach_delay: np.ndarray = field(init=False)
     # Optional dynamic box indices for overtake traffic
     traffic_t: float = 0.0
 
@@ -66,6 +72,11 @@ class LevelState:
         self.side_at_gate = np.zeros(n, dtype=np.bool_)
         self.start_pos = np.zeros((n, 3), dtype=np.float32)
         self.sim_time = np.zeros(n, dtype=np.float32)
+        self.pole_hold_steps = np.zeros(n, dtype=np.int32)
+        self.poles_reached = np.zeros(n, dtype=np.int32)
+        self.pole_timer = np.zeros(n, dtype=np.int32)
+        self.relocate_after = np.full(n, 140, dtype=np.int32)
+        self.post_reach_delay = np.full(n, -1, dtype=np.int32)
 
     def reset_mask(self, mask: np.ndarray, pos: np.ndarray, goal: np.ndarray) -> None:
         if not np.any(mask):
@@ -86,6 +97,10 @@ class LevelState:
         self.side_at_gate[mask] = False
         self.start_pos[mask] = pos[mask]
         self.sim_time[mask] = 0.0
+        self.pole_hold_steps[mask] = 0
+        self.poles_reached[mask] = 0
+        self.pole_timer[mask] = 0
+        self.post_reach_delay[mask] = -1
 
 
 def _body_up_y(quat: np.ndarray) -> np.ndarray:
@@ -122,7 +137,17 @@ class LevelEnv:
         seed: int = 42,
         difficulty: float = 0.0,
         reward_weights: dict[str, float] | None = None,
+        dynamic_pole: bool = True,
     ) -> None:
+        if level_name not in LEVEL_SPECS:
+            raise ValueError(f"Unknown level '{level_name}'. Available: {list(LEVEL_SPECS)}")
+        self.level_name = level_name
+        self.spec = LEVEL_SPECS[level_name]
+        self.num_cars = int(num_cars)
+        self.seed = int(seed)
+        self.difficulty = float(np.clip(difficulty, 0.0, 1.0))
+        self.dynamic_pole = bool(dynamic_pole)
+        self._pole_rng = np.random.default_rng(self.seed + 1337)
         if level_name not in LEVEL_SPECS:
             raise ValueError(f"Unknown level '{level_name}'. Available: {list(LEVEL_SPECS)}")
         self.level_name = level_name
@@ -178,7 +203,36 @@ class LevelEnv:
         self.state.reset_mask(all_mask, self.sim.pos, self.goal_np)
         self.state.traffic_t = 0.0
         self.cur_return.fill(0.0)
+        if self.level_name == "level9_pole_chase":
+            if self.dynamic_pole:
+                self._randomize_poles(all_mask)
+            else:
+                self.sim.car_goals[:] = self.goal_np[None, :]
+                self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - self.sim.car_goals, axis=1).astype(np.float32)
+            self.sim.sync_pole_obs()
         return obs
+
+    def _randomize_poles(self, mask: np.ndarray) -> None:
+        """Relocate poles randomly on the 60x60 platform (at least 8 m from each car)."""
+        idxs = np.nonzero(mask)[0]
+        if idxs.size == 0:
+            return
+        for idx in idxs:
+            cx, cz = float(self.sim.pos[idx, 0]), float(self.sim.pos[idx, 2])
+            for _ in range(12):
+                gx = float(self._pole_rng.uniform(-22.0, 22.0))
+                gz = float(self._pole_rng.uniform(-22.0, 22.0))
+                if math.hypot(gx - cx, gz - cz) >= 8.0:
+                    break
+            self.sim.car_goals[idx, 0] = gx
+            self.sim.car_goals[idx, 1] = 0.72
+            self.sim.car_goals[idx, 2] = gz
+            self.state.prev_dist[idx] = float(np.linalg.norm(self.sim.pos[idx] - self.sim.car_goals[idx]))
+            self.state.pole_hold_steps[idx] = 0
+            self.state.pole_timer[idx] = 0
+            self.state.post_reach_delay[idx] = -1
+            self.state.relocate_after[idx] = int(self._pole_rng.integers(60, 200))
+        self.sim.sync_pole_obs()
 
     def _update_dynamic_traffic(self) -> None:
         """Move truck & oncoming bus OBBs in level8_overtake without reallocating."""
@@ -344,6 +398,13 @@ class LevelEnv:
         self.sim.obs[idxs, 43:50] = 0.0
 
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
+        if self.level_name == "level9_pole_chase":
+            if self.dynamic_pole:
+                self._randomize_poles(mask)
+            else:
+                self.sim.car_goals[idxs] = self.goal_np[None, :]
+                self.state.prev_dist[idxs] = np.linalg.norm(self.sim.pos[idxs] - self.sim.car_goals[idxs], axis=1).astype(np.float32)
+            self.sim.sync_pole_obs()
         self.cur_return[idxs] = 0.0
 
 
@@ -763,6 +824,95 @@ def _rew_level8(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     return rew, terms, success, fail
 
 
+# ---------------------------------------------------------------------------
+# Level 9: Dynamic Pole Chase — reach the pole fast, stop there, handle moves
+# ---------------------------------------------------------------------------
+def _build_level9(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(30.0, 0.5, 30.0))
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=1.5,
+        spawn_yaw_noise=math.pi,
+        goal_pos=(0.0, 0.72, 18.0),
+        goal_radius=2.2,
+        max_episode_steps=360,
+    )
+    return w, cfg
+
+
+def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    vel = env.sim.vel
+    goals = env.sim.car_goals
+    diff = goals - pos
+    dist = np.linalg.norm(diff, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
+    up_y = _body_up_y(env.sim.quat)
+    dir_unit = diff / (dist[:, None] + 1e-5)
+    v_toward = np.sum(vel * dir_unit, axis=1).astype(np.float32)
+
+    at_pole = (dist <= 2.2) & (speed <= 1.5) & (up_y >= 0.85)
+    env.state.pole_hold_steps = np.where(at_pole, env.state.pole_hold_steps + 1, 0)
+    captured = env.state.pole_hold_steps == 15
+    env.state.poles_reached += captured.astype(np.int32)
+    env.state.pole_timer += 1
+
+    # Reward terms: go fast when far, brake sharply when close, hold steady at pole
+    far = (dist > 4.5).astype(np.float32)
+    close = (dist <= 4.5).astype(np.float32)
+    r_prog = wt["w_progress"] * delta_dist
+    r_speed = wt["w_speed"] * np.clip(v_toward, -20.0, 30.0) * far * 0.02
+    r_brake = -wt["w_brake"] * np.minimum(speed, 25.0) * close * 0.03
+    r_hold = wt["w_hold"] * at_pole.astype(np.float32) * 0.25
+    r_succ = wt["w_success"] * captured.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_speed + r_brake + r_hold + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog,
+        "speed": r_speed,
+        "brake": r_brake,
+        "hold": r_hold,
+        "success": r_succ,
+        "fall": r_fall,
+        "time": r_time,
+        "ctrl": r_ctrl,
+    }
+
+    if env.dynamic_pole:
+        # Handle relocations:
+        #  - On capture: 75% relocate immediately, 25% wait 30..60 ticks first
+        #  - Mid-chase: relocate when pole_timer >= relocate_after
+        reloc_mask = np.zeros(env.num_cars, dtype=np.bool_)
+        cap_idxs = np.nonzero(captured)[0]
+        for idx in cap_idxs:
+            if env._pole_rng.random() < 0.75:
+                reloc_mask[idx] = True
+            else:
+                env.state.post_reach_delay[idx] = int(env._pole_rng.integers(30, 60))
+        waiting = env.state.post_reach_delay > 0
+        env.state.post_reach_delay[waiting] -= 1
+        reloc_mask |= (env.state.post_reach_delay == 0)
+        reloc_mask |= (env.state.pole_timer >= env.state.relocate_after) & (~at_pole)
+        if np.any(reloc_mask):
+            env._randomize_poles(reloc_mask)
+        # Keep dynamic training running continuously until episode timeout
+        success = np.zeros(env.num_cars, dtype=np.bool_)
+    else:
+        # Fixed evaluation success: reached pole and stopped upright for 15 ticks
+        success = (env.state.poles_reached >= 1) & (~fell_mask)
+
+    fail = np.zeros_like(success)
+    return rew, terms, success, fail
+
+
 _STD_BOUNDS = {
     "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
     "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
@@ -836,5 +986,21 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         weight_bounds={**_STD_BOUNDS, "w_crash": WeightBound(2.0, 40.0, 12.0, "Collision penalty with truck or bus")},
         build_world=_build_level8,
         compute_reward_and_success=_rew_level8,
+    ),
+    "level9_pole_chase": LevelSpec(
+        name="level9_pole_chase",
+        objective_text="Sprint to the luminous pole as fast as possible and stop stably at its base; adapt immediately whenever the pole moves.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 1.5, "Delta-distance progress weight"),
+            "w_speed": WeightBound(0.0, 4.0, 1.0, "Approach speed reward when far from pole"),
+            "w_brake": WeightBound(0.0, 5.0, 1.5, "Braking penalty when close to pole"),
+            "w_hold": WeightBound(0.0, 5.0, 1.5, "Reward for holding stopped upright at pole"),
+            "w_success": WeightBound(10.0, 60.0, 25.0, "Capture bonus on 15-tick stop at pole"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.05, 0.008, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.002, "Action cost"),
+        },
+        build_world=_build_level9,
+        compute_reward_and_success=_rew_level9,
     ),
 }

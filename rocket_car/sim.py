@@ -71,6 +71,7 @@ class RocketCarSim:
 
         # In-place RL output buffers
         self.obs = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.car_goals = np.tile(np.array(self.config.goal_pos, dtype=np.float32), (n, 1))
         self.rew = np.zeros((n,), dtype=np.float32)
         self.terminated = np.zeros((n,), dtype=np.bool_)
         self.truncated = np.zeros((n,), dtype=np.bool_)
@@ -84,8 +85,36 @@ class RocketCarSim:
         self.truncated_t = torch.from_numpy(self.truncated)
         self.done_t = torch.from_numpy(self.done)
         self.hull_collision_t = torch.from_numpy(self.hull_collision)
+        self.car_goals_t = torch.from_numpy(self.car_goals)
 
         self.reset(seed=self.seed)
+
+    def sync_pole_obs(self) -> None:
+        """Write per-car relative goal vector (obs[:, 9:12]) and normalized world pole XYZ (obs[:, 50:53])."""
+        g = self.car_goals
+        d = g - self.pos
+        qw = self.quat[:, 0]
+        qx = self.quat[:, 1]
+        qy = self.quat[:, 2]
+        qz = self.quat[:, 3]
+        r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+        r01 = 2.0 * (qx * qy - qw * qz)
+        r02 = 2.0 * (qx * qz + qw * qy)
+        r10 = 2.0 * (qx * qy + qw * qz)
+        r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+        r12 = 2.0 * (qy * qz - qw * qx)
+        r20 = 2.0 * (qx * qz - qw * qy)
+        r21 = 2.0 * (qy * qz + qw * qx)
+        r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+        dx, dy, dz = d[:, 0], d[:, 1], d[:, 2]
+        self.obs[:, 9] = np.clip((r00 * dx + r10 * dy + r20 * dz) * np.float32(1.0 / 50.0), -2.0, 2.0)
+        self.obs[:, 10] = np.clip((r01 * dx + r11 * dy + r21 * dz) * np.float32(1.0 / 50.0), -2.0, 2.0)
+        self.obs[:, 11] = np.clip((r02 * dx + r12 * dy + r22 * dz) * np.float32(1.0 / 50.0), -2.0, 2.0)
+
+        self.obs[:, 50] = np.clip(g[:, 0] * np.float32(1.0 / 30.0), -2.0, 2.0)
+        self.obs[:, 51] = np.clip(g[:, 1] * np.float32(1.0 / 20.0), -2.0, 2.0)
+        self.obs[:, 52] = np.clip(g[:, 2] * np.float32(1.0 / 30.0), -2.0, 2.0)
 
     def reset(self, seed: int | None = None) -> np.ndarray:
         """Reset all N cars deterministically in parallel."""
@@ -123,6 +152,7 @@ class RocketCarSim:
             self._geom["arc_params"],
             self._geom["arc_bsphere"],
         )
+        self.sync_pole_obs()
         return self.obs
 
     def step(self, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -173,6 +203,7 @@ class RocketCarSim:
             self._geom["arc_params"],
             self._geom["arc_bsphere"],
         )
+        self.sync_pole_obs()
         return self.obs, self.rew, self.terminated, self.truncated
 
     def step_torch(

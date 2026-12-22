@@ -75,6 +75,12 @@ class RocketCarViewer {
 
   private manualFlightMode = false;
   private manualFlight: ManualFlightClient;
+  private movePoleMode = false;
+  private liveGoal: [number, number, number] = [0, 0.72, 18];
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointerNdc = new THREE.Vector2();
+  private readonly floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private readonly tmpHit = new THREE.Vector3();
 
   // UI refs
   private elReplaySelect!: HTMLSelectElement;
@@ -245,7 +251,9 @@ class RocketCarViewer {
             <button id="debug-toggle">Debug</button>
           </div>
           <div class="btn-group">
-            <button id="flight-btn">Manual Flight</button>
+            <button id="flight-btn">Live / Manual</button>
+            <button id="move-pole-btn">Move Pole</button>
+            <button id="rand-pole-btn">Random Pole</button>
             <button id="png-btn">PNG</button>
             <button id="webm-btn">1080p60 WebM</button>
           </div>
@@ -354,6 +362,39 @@ class RocketCarViewer {
     });
 
     this.elFlightBtn.addEventListener("click", () => this.toggleManualFlight());
+    const movePoleBtn = this.hudRoot.querySelector<HTMLButtonElement>("#move-pole-btn")!;
+    movePoleBtn.addEventListener("click", () => {
+      this.movePoleMode = !this.movePoleMode;
+      movePoleBtn.classList.toggle("active", this.movePoleMode);
+      this.renderer.domElement.style.cursor = this.movePoleMode ? "crosshair" : "";
+    });
+    this.hudRoot.querySelector("#rand-pole-btn")!.addEventListener("click", () => {
+      if (this.manualFlightMode) {
+        this.manualFlight.sendRandomPole();
+      } else if (this.worldVisuals && this.replay) {
+        const gx = (Math.random() * 2 - 1) * 20;
+        const gz = (Math.random() * 2 - 1) * 20;
+        this.liveGoal = [gx, 0.72, gz];
+        this.worldVisuals.setGoalPosition(gx, 0.72, gz);
+      }
+    });
+    this.renderer.domElement.addEventListener("pointerdown", (e) => {
+      if (!this.movePoleMode && !e.shiftKey) return;
+      if (e.button !== 0) return;
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      if (this.raycaster.ray.intersectPlane(this.floorPlane, this.tmpHit)) {
+        const px = Math.max(-28, Math.min(28, this.tmpHit.x));
+        const pz = Math.max(-28, Math.min(28, this.tmpHit.z));
+        this.liveGoal = [px, 0.72, pz];
+        this.worldVisuals?.setGoalPosition(px, 0.72, pz);
+        if (this.manualFlightMode) {
+          this.manualFlight.sendSetPole(px, 0.72, pz);
+        }
+      }
+    });
     this.hudRoot.querySelector("#png-btn")!.addEventListener("click", () => this.exportPNG());
     this.hudRoot.querySelector("#webm-btn")!.addEventListener("click", () => void this.exportWebM());
   }
@@ -571,6 +612,10 @@ class RocketCarViewer {
       if (snap) {
         this.carStates[0] = snap.car;
         dbgFrame = snap.debug;
+        if (snap.goal) {
+          this.liveGoal = snap.goal;
+          this.worldVisuals.setGoalPosition(snap.goal[0], snap.goal[1], snap.goal[2]);
+        }
         count = 1;
       } else {
         sampleCarState(this.replay, this.frameFloat, 0, this.carStates[0]);
@@ -593,7 +638,8 @@ class RocketCarViewer {
     this.suction.update(this.carStates, count, this.simClock);
 
     if (this.debuggerOverlay) {
-      this.debuggerOverlay.update(focusCar, dbgFrame, this.replay.header.world.goal, this.debugOpts);
+      const activeGoal = this.manualFlightMode ? this.liveGoal : this.replay.header.world.goal;
+      this.debuggerOverlay.update(focusCar, dbgFrame, activeGoal, this.debugOpts);
     }
 
     if (this.debugOpts.enabled && focusCar) {

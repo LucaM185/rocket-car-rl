@@ -4,6 +4,7 @@ import type { CarState, DebugFrame } from "./types";
 export interface ManualFlightSnapshot {
   car: CarState;
   debug: DebugFrame;
+  goal?: [number, number, number];
 }
 
 /**
@@ -81,6 +82,7 @@ export class ManualFlightClient {
             suction_normal?: [number, number, number];
             rays?: number[];
             action?: number[];
+            goal?: [number, number, number];
             reward?: number;
             terms?: Record<string, number>;
           };
@@ -117,6 +119,7 @@ export class ManualFlightClient {
                 rew: msg.reward ?? 0,
                 terms: msg.terms ?? {},
               },
+              goal: msg.goal,
             };
           }
         } catch {
@@ -206,6 +209,16 @@ export class ManualFlightClient {
     this.pendingReset = false;
     this.pendingCeiling = false;
     this.ws.send(JSON.stringify(payload));
+  }
+
+  public sendSetPole(x: number, y: number, z: number): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: "set_pole", pos: [x, y, z] }));
+  }
+
+  public sendRandomPole(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: "random_pole" }));
   }
 
   public getSnapshot(): ManualFlightSnapshot | null {
