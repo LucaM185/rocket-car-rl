@@ -104,10 +104,15 @@ async def run_server(
                         sim.car_goals[0, :] = np.array([px, py, pz], dtype=np.float32)
                         sim.sync_pole_obs()
                 elif mtype == "random_pole":
-                    if level == "level9_pole_chase" and rng.random() < 0.45:
-                        gx = float(rng.uniform(7.5, 20.5))
-                        gy = 5.92
-                        gz = float(rng.uniform(7.5, 20.5))
+                    if level == "level9_pole_chase" and rng.random() < 0.60:
+                        islands = (
+                            (-14.0, 14.0, 5.5, 3.42),
+                            (14.0, 14.0, 6.0, 5.92),
+                            (0.0, -16.0, 5.5, 8.42),
+                        )
+                        ix, iz, hs, gy = islands[int(rng.integers(0, len(islands)))]
+                        gx = float(rng.uniform(ix - hs, ix + hs))
+                        gz = float(rng.uniform(iz - hs, iz + hs))
                     else:
                         gx = float(rng.uniform(-22.0, 22.0))
                         gy = 0.72

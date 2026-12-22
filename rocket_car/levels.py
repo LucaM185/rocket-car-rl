@@ -52,6 +52,8 @@ class LevelState:
     pole_timer: np.ndarray = field(init=False)
     relocate_after: np.ndarray = field(init=False)
     post_reach_delay: np.ndarray = field(init=False)
+    inverted_steps: np.ndarray = field(init=False)
+    prev_vert_err: np.ndarray = field(init=False)
     # Optional dynamic box indices for overtake traffic
     traffic_t: float = 0.0
 
@@ -77,6 +79,8 @@ class LevelState:
         self.pole_timer = np.zeros(n, dtype=np.int32)
         self.relocate_after = np.full(n, 140, dtype=np.int32)
         self.post_reach_delay = np.full(n, -1, dtype=np.int32)
+        self.inverted_steps = np.zeros(n, dtype=np.int32)
+        self.prev_vert_err = np.zeros(n, dtype=np.float32)
 
     def reset_mask(self, mask: np.ndarray, pos: np.ndarray, goal: np.ndarray) -> None:
         if not np.any(mask):
@@ -101,6 +105,8 @@ class LevelState:
         self.poles_reached[mask] = 0
         self.pole_timer[mask] = 0
         self.post_reach_delay[mask] = -1
+        self.inverted_steps[mask] = 0
+        self.prev_vert_err[mask] = 0.0
 
 
 def _body_up_y(quat: np.ndarray) -> np.ndarray:
@@ -207,43 +213,60 @@ class LevelEnv:
             if self.dynamic_pole:
                 self._randomize_poles(all_mask)
             else:
-                self.sim.car_goals[:] = self.goal_np[None, :]
+                # Deterministic multi-height eval: cover floor + Low + Mid + High islands evenly!
+                targets = np.array(
+                    [
+                        [0.0, 0.72, 16.0],     # floor
+                        [-14.0, 3.42, 14.0],   # low island (top y=2.7)
+                        [14.0, 5.92, 14.0],    # mid island (top y=5.2)
+                        [0.0, 8.42, -16.0],    # high island (top y=7.7)
+                    ],
+                    dtype=np.float32,
+                )
+                for i in range(self.num_cars):
+                    self.sim.car_goals[i] = targets[i % 4]
                 self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - self.sim.car_goals, axis=1).astype(np.float32)
+                self.state.prev_vert_err[:] = np.abs(self.sim.car_goals[:, 1] - self.sim.pos[:, 1]).astype(np.float32)
             self.sim.sync_pole_obs()
         return obs
 
     def _randomize_poles(self, mask: np.ndarray) -> None:
-        """Relocate poles randomly on either the main platform (60%) or floating island (40%)."""
+        """Relocate poles across main floor (45%) and 3 floating islands of different heights (55%)."""
         idxs = np.nonzero(mask)[0]
         if idxs.size == 0:
             return
+        # (center_x, center_z, half_span, pole_y)
+        islands = (
+            (-14.0, 14.0, 5.5, 3.42),   # Low island (top y=2.7)
+            (14.0, 14.0, 6.0, 5.92),    # Mid island (top y=5.2)
+            (0.0, -16.0, 5.5, 8.42),    # High island (top y=7.7)
+        )
         for idx in idxs:
             cx, cz = float(self.sim.pos[idx, 0]), float(self.sim.pos[idx, 2])
-            on_island = self._pole_rng.random() < 0.40
-            if on_island:
-                # Floating island top surface at y = 5.2, X in [5, 23], Z in [5, 23]
-                gx = float(self._pole_rng.uniform(7.5, 20.5))
-                gy = 5.92
-                gz = float(self._pole_rng.uniform(7.5, 20.5))
+            if self._pole_rng.random() < 0.55:
+                isl = islands[int(self._pole_rng.integers(0, len(islands)))]
+                gx = float(self._pole_rng.uniform(isl[0] - isl[2], isl[0] + isl[2]))
+                gz = float(self._pole_rng.uniform(isl[1] - isl[2], isl[1] + isl[2]))
+                gy = isl[3]
             else:
                 gy = 0.72
-                gx, gz = 0.0, 18.0
+                gx, gz = 0.0, 16.0
                 for _ in range(16):
-                    cx_g = float(self._pole_rng.uniform(-22.0, 22.0))
-                    cz_g = float(self._pole_rng.uniform(-22.0, 22.0))
-                    # Avoid placing directly under the floating island shadow
-                    in_shadow = (4.0 <= cx_g <= 24.0) and (4.0 <= cz_g <= 24.0)
-                    if not in_shadow and math.hypot(cx_g - cx, cz_g - cz) >= 8.0:
+                    cx_g = float(self._pole_rng.uniform(-24.0, 24.0))
+                    cz_g = float(self._pole_rng.uniform(-24.0, 24.0))
+                    in_shadow = any(abs(cx_g - ix) <= hs + 3.0 and abs(cz_g - iz) <= hs + 3.0 for ix, iz, hs, _ in islands)
+                    if not in_shadow and math.hypot(cx_g - cx, cz_g - cz) >= 7.0:
                         gx, gz = cx_g, cz_g
                         break
             self.sim.car_goals[idx, 0] = gx
             self.sim.car_goals[idx, 1] = gy
             self.sim.car_goals[idx, 2] = gz
             self.state.prev_dist[idx] = float(np.linalg.norm(self.sim.pos[idx] - self.sim.car_goals[idx]))
+            self.state.prev_vert_err[idx] = abs(gy - float(self.sim.pos[idx, 1]))
             self.state.pole_hold_steps[idx] = 0
             self.state.pole_timer[idx] = 0
             self.state.post_reach_delay[idx] = -1
-            self.state.relocate_after[idx] = int(self._pole_rng.integers(75, 210))
+            self.state.relocate_after[idx] = int(self._pole_rng.integers(80, 220))
         self.sim.sync_pole_obs()
 
     def _update_dynamic_traffic(self) -> None:
@@ -837,21 +860,23 @@ def _rew_level8(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
 
 
 # ---------------------------------------------------------------------------
-# Level 9: Dynamic Pole Chase + Floating Island — reach & stop on floor or island
+# Level 9: Dynamic Pole Chase + 3 Multi-Height Floating Islands (Up & Down)
 # ---------------------------------------------------------------------------
 def _build_level9(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
     w = WorldGeometry()
     # Main platform: 60x60m, top surface at y = 0.0
     w.add_box(center=(0.0, -0.5, 0.0), half_extents=(30.0, 0.5, 30.0), flags=0)
-    # Floating island (flags=1 => NO support posts in viewer): 18x18m, top surface at y = 5.2
-    w.add_box(center=(14.0, 4.7, 14.0), half_extents=(9.0, 0.5, 9.0), flags=1)
+    # 3 floating islands of different heights (flags=1 => NO support posts in viewer):
+    w.add_box(center=(-14.0, 2.2, 14.0), half_extents=(8.0, 0.5, 8.0), flags=1)   # Low island: top y = 2.7
+    w.add_box(center=(14.0, 4.7, 14.0), half_extents=(8.5, 0.5, 8.5), flags=1)    # Mid island: top y = 5.2
+    w.add_box(center=(0.0, 7.2, -16.0), half_extents=(8.0, 0.5, 8.0), flags=1)    # High island: top y = 7.7
     cfg = SimConfig(
-        spawn_pos=(-6.0, 0.72, -6.0),
-        spawn_pos_noise=1.5,
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=2.0,
         spawn_yaw_noise=math.pi,
-        goal_pos=(14.0, 5.92, 14.0),  # start pole right on the floating island!
+        goal_pos=(14.0, 5.92, 14.0),
         goal_radius=2.2,
-        max_episode_steps=360,
+        max_episode_steps=390,
     )
     return w, cfg
 
@@ -866,38 +891,53 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
     env.state.prev_dist = dist
 
+    # Strict potential-based vertical error delta (works symmetrically UP to islands & DOWN to floor, zero farming!)
+    vert_err = np.abs(goals[:, 1] - pos[:, 1]).astype(np.float32)
+    delta_vert = np.clip(env.state.prev_vert_err - vert_err, -2.0, 2.0)
+    env.state.prev_vert_err = vert_err
+
     speed = np.linalg.norm(vel, axis=1).astype(np.float32)
     up_y = _body_up_y(env.sim.quat)
     dir_unit = diff / (dist[:, None] + 1e-5)
     v_toward = np.sum(vel * dir_unit, axis=1).astype(np.float32)
 
-    at_pole = (dist <= 2.4) & (speed <= 1.8) & (up_y >= 0.85)
+    # Track belly-up inversion and roof (TOP) collisions
+    roof_hit = env.sim.hull_collision[:, 4]  # TOP sensor
+    inverted = up_y < -0.25
+    env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
+    belly_fail = env.state.inverted_steps >= 25  # ~0.83s upside-down => terminal fail!
+
+    at_pole = (dist <= 2.4) & (speed <= 1.8) & (up_y >= 0.82)
     env.state.pole_hold_steps = np.where(at_pole, env.state.pole_hold_steps + 1, 0)
     captured = env.state.pole_hold_steps == 15
     env.state.poles_reached += captured.astype(np.int32)
     env.state.pole_timer += 1
 
-    # Reward terms: go fast when far, gain altitude when pole is on the floating island, brake close, hold steady
+    # Reward terms:
     far = (dist > 4.5).astype(np.float32)
     close = (dist <= 4.5).astype(np.float32)
-    need_lift = (goals[:, 1] > 2.5).astype(np.float32) * (pos[:, 1] < goals[:, 1] - 0.3).astype(np.float32)
     r_prog = wt["w_progress"] * delta_dist
+    r_vert = 0.85 * delta_vert
     r_speed = wt["w_speed"] * np.clip(v_toward, -20.0, 30.0) * far * 0.02
-    r_lift = 0.06 * np.clip(vel[:, 1], -5.0, 15.0) * need_lift
     r_brake = -wt["w_brake"] * np.minimum(speed, 25.0) * close * 0.03
     r_hold = wt["w_hold"] * at_pole.astype(np.float32) * 0.25
+    # BIG penalties for flipping belly-up or hitting the roof!
+    r_flip = -wt.get("w_flip", 1.2) * np.maximum(0.0, 0.35 - up_y) * 0.45
+    r_roof = -wt.get("w_roof", 2.0) * roof_hit - 18.0 * belly_fail.astype(np.float32)
     r_succ = wt["w_success"] * captured.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_speed + r_lift + r_brake + r_hold + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_speed + r_brake + r_hold + r_flip + r_roof + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
+        "vert": r_vert,
         "speed": r_speed,
-        "lift": r_lift,
         "brake": r_brake,
         "hold": r_hold,
+        "flip_pen": r_flip,
+        "roof_pen": r_roof,
         "success": r_succ,
         "fall": r_fall,
         "time": r_time,
@@ -905,9 +945,6 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     }
 
     if env.dynamic_pole:
-        # Handle relocations:
-        #  - On capture: 75% relocate immediately, 25% wait 30..60 ticks first
-        #  - Mid-chase: relocate when pole_timer >= relocate_after
         reloc_mask = np.zeros(env.num_cars, dtype=np.bool_)
         cap_idxs = np.nonzero(captured)[0]
         for idx in cap_idxs:
@@ -921,13 +958,12 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
         reloc_mask |= (env.state.pole_timer >= env.state.relocate_after) & (~at_pole)
         if np.any(reloc_mask):
             env._randomize_poles(reloc_mask)
-        # Keep dynamic training running continuously until episode timeout
         success = np.zeros(env.num_cars, dtype=np.bool_)
     else:
-        # Fixed evaluation success: reached pole and stopped upright for 15 ticks
-        success = (env.state.poles_reached >= 1) & (~fell_mask)
+        success = (env.state.poles_reached >= 1) & (~fell_mask) & (~belly_fail)
 
-    fail = np.zeros_like(success)
+    fail = belly_fail
+    return rew, terms, success, fail
     return rew, terms, success, fail
 
 
@@ -1017,6 +1053,8 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
             "w_time": WeightBound(0.0, 0.05, 0.008, "Per-step time cost"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.002, "Action cost"),
+            "w_flip": WeightBound(0.2, 5.0, 1.2, "Penalty for tilting/flipping belly-up"),
+            "w_roof": WeightBound(0.5, 10.0, 2.0, "Penalty per roof (TOP) hull contact tick"),
         },
         build_world=_build_level9,
         compute_reward_and_success=_rew_level9,

@@ -530,10 +530,10 @@ class RocketCarViewer {
       this.renderer.domElement.style.cursor = "crosshair";
     }
 
-    // Frame the full live platform and floating island cleanly
+    // Frame the full live platform and all 3 multi-height floating islands cleanly
     this.cameraMode = "orbit";
-    this.camera.position.set(-28, 22, -26);
-    this.controls.target.set(5, 2.2, 5);
+    this.camera.position.set(-34, 26, -34);
+    this.controls.target.set(0, 2.5, 2);
     this.controls.update();
     this.updateFlightUI();
   }
