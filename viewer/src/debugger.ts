@@ -208,6 +208,12 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
     .map((c, i) => `<span class="wc ${c ? "on" : ""}">${["FL", "FR", "RL", "RR"][i]}</span>`)
     .join("");
 
+  const hc = dbg?.hull_collision ?? [0, 0, 0, 0, 0, 0, 0];
+  const hcLabels = ["F", "B", "L", "R", "TOP", "BOT", "HULL"];
+  const hcDots = hcLabels
+    .map((lbl, i) => `<span class="wc ${hc[i] > 0.5 ? "hit" : ""}">${lbl}</span>`)
+    .join("");
+
   const actStr = dbg ? dbg.action.map((a) => a.toFixed(2)).join(" ") : "—";
   const terms = dbg?.terms ? Object.entries(dbg.terms) : [];
   const termsHtml =
@@ -223,6 +229,7 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
       <div class="tel-kv"><label>Normal</label><b>${car.suctionNormal.map((x) => x.toFixed(2)).join(", ")}</b></div>
     </div>
     <div class="tel-section"><label>Wheel Contact</label><div class="wc-row">${wcDots}</div></div>
+    <div class="tel-section"><label>Hull Collision (excl. wheels)</label><div class="wc-row hc-row">${hcDots}</div></div>
     <div class="tel-section"><label>Thrusters</label>${thrBars}</div>
     <div class="tel-section"><label>Action [9]</label><code class="act-code">${actStr}</code></div>
     <div class="tel-section"><label>Reward Terms</label>${termsHtml}</div>

@@ -254,6 +254,21 @@ select {
   color: #a8ffd6;
 }
 
+.wc.hit {
+  background: rgba(255, 59, 78, 0.28);
+  border-color: rgba(255, 59, 78, 0.72);
+  color: #ff99a3;
+}
+
+.hc-row {
+  gap: 3px;
+}
+
+.hc-row .wc {
+  font-size: 9px;
+  padding: 2px 0;
+}
+
 .thr-row {
   display: grid;
   grid-template-columns: 36px 1fr 30px;

@@ -7,6 +7,7 @@ import torch
 
 from .config import (
     ACT_DIM,
+    NUM_COLLISION_SENSORS,
     NUM_THRUSTERS,
     NUM_WHEELS,
     OBS_DIM,
@@ -61,6 +62,8 @@ class RocketCarSim:
         self.suction_normal = np.zeros((n, 3), dtype=np.float32)
         self.suction_normal[:, 1] = 1.0
         self.thruster_level = np.zeros((n, NUM_THRUSTERS), dtype=np.float32)
+        # Hull collision detectors: [front, back, left, right, top, bottom, any_hull (excl. wheels)]
+        self.hull_collision = np.zeros((n, NUM_COLLISION_SENSORS), dtype=np.float32)
 
         self.prev_action = np.zeros((n, ACT_DIM), dtype=np.float32)
         self.step_count = np.zeros((n,), dtype=np.int32)
@@ -80,6 +83,7 @@ class RocketCarSim:
         self.terminated_t = torch.from_numpy(self.terminated)
         self.truncated_t = torch.from_numpy(self.truncated)
         self.done_t = torch.from_numpy(self.done)
+        self.hull_collision_t = torch.from_numpy(self.hull_collision)
 
         self.reset(seed=self.seed)
 
@@ -100,6 +104,7 @@ class RocketCarSim:
             self.suction_strength,
             self.suction_normal,
             self.thruster_level,
+            self.hull_collision,
             self.prev_action,
             self.step_count,
             self.rng_state,
@@ -143,6 +148,7 @@ class RocketCarSim:
             self.suction_strength,
             self.suction_normal,
             self.thruster_level,
+            self.hull_collision,
             self.prev_action,
             self.step_count,
             self.rng_state,

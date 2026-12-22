@@ -113,6 +113,7 @@ class ReplayRecorder:
                     "vel": [round(float(x), 3) for x in self.sim.vel[0]],
                     "angvel": [round(float(x), 3) for x in self.sim.angvel[0]],
                     "rays": [round(float(x), 3) for x in self.sim.obs[0, 27:43]],
+                    "hull_collision": [float(x) for x in self.sim.hull_collision[0]],
                     "action": [round(float(x), 3) for x in self.sim.prev_action[0]],
                     "rew": round(float(self.sim.rew[0]), 4),
                     "terms": reward_terms or {},

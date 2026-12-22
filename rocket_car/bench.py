@@ -20,6 +20,7 @@ def sim_array_bytes(sim: RocketCarSim) -> int:
         sim.pos, sim.quat, sim.vel, sim.angvel,
         sim.wheel_comp, sim.wheel_contact, sim.wheel_spin, sim.wheel_steer,
         sim.suction_strength, sim.suction_normal, sim.thruster_level,
+        sim.hull_collision,
         sim.prev_action, sim.step_count, sim.rng_state,
         sim.obs, sim.rew, sim.terminated, sim.truncated, sim.done,
     ]

@@ -7,12 +7,22 @@ import os
 import numpy as np
 
 
-OBS_DIM: int = 43
+OBS_DIM: int = 50
 ACT_DIM: int = 9
 NUM_WHEELS: int = 4
 NUM_THRUSTERS: int = 6
 NUM_HULL_POINTS: int = 10
 NUM_OBS_RAYS: int = 16
+NUM_COLLISION_SENSORS: int = 7
+COLLISION_SENSOR_NAMES: tuple[str, ...] = (
+    "front",
+    "back",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "any_hull",
+)
 
 
 @dataclass(frozen=True)

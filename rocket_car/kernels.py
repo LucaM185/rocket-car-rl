@@ -36,6 +36,7 @@ F_VT_EPS = np.float32(1e-4)
 F_TIME_PEN = np.float32(0.005)
 F_VEL_BRAKE = np.float32(0.5)
 F_CAR_R = np.float32(2.65)
+F_COL_THRESH = np.float32(0.35)
 
 
 @njit(fastmath=FASTMATH, cache=True, inline="always")
@@ -572,7 +573,7 @@ def _write_obs_for_car(
     arc_center, arc_rot, arc_params, arc_bsphere,
     obs,
 ):
-    """Write normalized 43-dim observation in place for car i."""
+    """Write normalized 50-dim observation in place for car i (43..49 = hull collision sensors)."""
     # 0..2: body-frame linear velocity
     obs[i, 0] = _clamp_f32((r00 * vx + r10 * vy + r20 * vz) * INV_VEL, -F2, F2)
     obs[i, 1] = _clamp_f32((r01 * vx + r11 * vy + r21 * vz) * INV_VEL, -F2, F2)
@@ -637,6 +638,7 @@ def reset_all_kernel(
     pos, quat, vel, angvel,
     wheel_comp, wheel_contact, wheel_spin, wheel_steer,
     suction_strength, suction_normal, thruster_level,
+    hull_collision,
     prev_action, step_count, rng_state,
     obs, rew, terminated, truncated, done,
     params, obs_ray_dirs,
@@ -707,6 +709,9 @@ def reset_all_kernel(
         suction_normal[i, 2] = F0
         for th in range(6):
             thruster_level[i, th] = F0
+        for cs in range(7):
+            hull_collision[i, cs] = F0
+            obs[i, 43 + cs] = F0
         for a_idx in range(9):
             prev_action[i, a_idx] = F0
 
@@ -744,6 +749,7 @@ def step_kernel(
     pos, quat, vel, angvel,
     wheel_comp, wheel_contact, wheel_spin, wheel_steer,
     suction_strength, suction_normal, thruster_level,
+    hull_collision,
     prev_action, step_count, rng_state,
     # Output arrays
     obs, rew, terminated, truncated, done,
@@ -913,6 +919,15 @@ def step_kernel(
         suc_nx = F0
         suc_ny = F1
         suc_nz = F0
+
+        # Per-side hull collision sensors + master non-wheel hull collision (accumulated over substeps)
+        c_front = F0
+        c_back = F0
+        c_left = F0
+        c_right = F0
+        c_top = F0
+        c_bot = F0
+        c_any = F0
 
         r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(qw, qx, qy, qz)
 
@@ -1273,6 +1288,26 @@ def step_kernel(
                     )
 
                 if pen > F0:
+                    # Normal in body frame (inward reaction force normal on the car)
+                    nbx = r00 * cnx + r10 * cny + r20 * cnz
+                    nby = r01 * cnx + r11 * cny + r21 * cnz
+                    nbz = r02 * cnx + r12 * cny + r22 * cnz
+
+                    # Record per-side + master non-wheel hull collision detectors
+                    c_any = F1
+                    if nbz < -F_COL_THRESH:
+                        c_front = F1
+                    if nbz > F_COL_THRESH:
+                        c_back = F1
+                    if nbx < -F_COL_THRESH:
+                        c_left = F1
+                    if nbx > F_COL_THRESH:
+                        c_right = F1
+                    if nby < -F_COL_THRESH:
+                        c_top = F1
+                    if nby > F_COL_THRESH:
+                        c_bot = F1
+
                     # World angular velocity (updated as impulses apply)
                     wwx = r00 * wbx + r01 * wby + r02 * wbz
                     wwy = r10 * wbx + r11 * wby + r12 * wbz
@@ -1284,11 +1319,6 @@ def step_kernel(
                     vn = vpx * cnx + vpy * cny + vpz * cnz
 
                     if vn < F0:
-                        # Normal in body frame
-                        nbx = r00 * cnx + r10 * cny + r20 * cnz
-                        nby = r01 * cnx + r11 * cny + r21 * cnz
-                        nbz = r02 * cnx + r12 * cny + r22 * cnz
-
                         # r_b x n_b
                         rn_x = hby * nbz - hbz * nby
                         rn_y = hbz * nbx - hbx * nbz
@@ -1442,6 +1472,13 @@ def step_kernel(
             wcomp2 = F0
             wcomp3 = F0
             suc_s = F0
+            c_front = F0
+            c_back = F0
+            c_left = F0
+            c_right = F0
+            c_top = F0
+            c_bot = F0
+            c_any = F0
             step_count[i] = np.int32(0)
             for a_idx in range(9):
                 prev_action[i, a_idx] = F0
@@ -1478,6 +1515,13 @@ def step_kernel(
         suction_normal[i, 0] = suc_nx
         suction_normal[i, 1] = suc_ny
         suction_normal[i, 2] = suc_nz
+        hull_collision[i, 0] = c_front
+        hull_collision[i, 1] = c_back
+        hull_collision[i, 2] = c_left
+        hull_collision[i, 3] = c_right
+        hull_collision[i, 4] = c_top
+        hull_collision[i, 5] = c_bot
+        hull_collision[i, 6] = c_any
 
         # Write observations in place
         _write_obs_for_car(
@@ -1495,3 +1539,10 @@ def step_kernel(
             arc_center, arc_rot, arc_params, arc_bsphere,
             obs,
         )
+        obs[i, 43] = c_front
+        obs[i, 44] = c_back
+        obs[i, 45] = c_left
+        obs[i, 46] = c_right
+        obs[i, 47] = c_top
+        obs[i, 48] = c_bot
+        obs[i, 49] = c_any

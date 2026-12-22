@@ -327,6 +327,7 @@ class LevelEnv:
         self.sim.suction_strength[idxs] = 0.0
         self.sim.suction_normal[idxs] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
         self.sim.thruster_level[idxs] = 0.0
+        self.sim.hull_collision[idxs] = 0.0
         self.sim.prev_action[idxs] = 0.0
         self.sim.step_count[idxs] = 0
         self.sim.terminated[idxs] = False
@@ -340,6 +341,7 @@ class LevelEnv:
         self.sim.obs[idxs, 8] = 0.0
         self.sim.obs[idxs, 12] = np.float32(sy / 20.0)
         self.sim.obs[idxs, 13:27] = 0.0
+        self.sim.obs[idxs, 43:50] = 0.0
 
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
         self.cur_return[idxs] = 0.0

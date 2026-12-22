@@ -148,6 +148,8 @@ def write_simulation_html(
   .wc-row {{ display:grid; grid-template-columns: repeat(4, 1fr); gap:4px; margin:4px 0 6px; }}
   .wc {{ text-align:center; padding:2px 0; border-radius:4px; font-size:10px; border:1px solid var(--border); color:var(--muted); }}
   .wc.on {{ background:rgba(61,220,151,0.22); border-color:var(--green); color:var(--green); }}
+  .wc.hit {{ background:rgba(255,59,78,0.28); border-color:var(--accent); color:#ff7b88; }}
+  .hc-row {{ grid-template-columns: repeat(7, 1fr); }}
   .bar {{ display:flex; align-items:center; gap:6px; font-size:10px; margin:2px 0; }}
   .bar span:first-child {{ width:34px; color:var(--muted); }}
   .track {{ flex:1; height:5px; background:rgba(255,255,255,0.08); border-radius:3px; overflow:hidden; }}
@@ -185,6 +187,12 @@ def write_simulation_html(
     <div class="wc-row">
       <div class="wc" id="wc0">FL</div><div class="wc" id="wc1">FR</div>
       <div class="wc" id="wc2">RL</div><div class="wc" id="wc3">RR</div>
+    </div>
+    <div class="wc-row hc-row">
+      <div class="wc" id="hc0">F</div><div class="wc" id="hc1">B</div>
+      <div class="wc" id="hc2">L</div><div class="wc" id="hc3">R</div>
+      <div class="wc" id="hc4">TOP</div><div class="wc" id="hc5">BOT</div>
+      <div class="wc" id="hc6">HULL</div>
     </div>
     <div id="t-thr"></div>
     <div class="sub" id="t-terms" style="margin-top:6px"></div>
@@ -553,6 +561,8 @@ function tick(now) {{
       const flg = row0[23] | 0;
       document.getElementById('t-flg').textContent = (flg & 2) ? 'SUCCESS' : ((flg & 1) ? 'ALIVE' : 'DONE');
       for (let w=0; w<4; w++) document.getElementById('wc'+w).classList.toggle('on', (flg & (4 << w)) !== 0);
+      const hc = (DBG0[fi] && DBG0[fi].hull_collision) || [0,0,0,0,0,0,0];
+      for (let h=0; h<7; h++) document.getElementById('hc'+h).classList.toggle('hit', (hc[h] || 0) > 0.5);
       for (let t=0; t<6; t++) {{
         const lv = Math.max(0, Math.min(1, row0[13+t] || 0));
         document.getElementById('tb'+t).style.width = `${{lv*100}}%`;

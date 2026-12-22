@@ -75,6 +75,7 @@ export class ManualFlightClient {
             wheel_spin?: [number, number, number, number];
             wheel_steer?: [number, number];
             wheel_contact?: boolean[];
+            hull_collision?: number[];
             thruster_level?: [number, number, number, number, number, number];
             suction_strength?: number;
             suction_normal?: [number, number, number];
@@ -111,6 +112,7 @@ export class ManualFlightClient {
                 vel,
                 angvel: msg.angvel ?? [0, 0, 0],
                 rays: msg.rays ?? new Array(16).fill(1),
+                hull_collision: msg.hull_collision ?? [0, 0, 0, 0, 0, 0, 0],
                 action: msg.action ?? this.computeAction(),
                 rew: msg.reward ?? 0,
                 terms: msg.terms ?? {},

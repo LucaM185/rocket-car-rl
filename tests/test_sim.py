@@ -268,3 +268,57 @@ def test_no_float64_in_compiled_step_kernel():
     step_kernel.inspect_types(file=buf)
     ir_text = buf.getvalue()
     assert "float64" not in ir_text, "Found unintended float64 in compiled step_kernel IR!"
+
+
+def test_hull_and_wheel_collision_detectors():
+    """Verify per-side hull sensors (front, back, left, right, top, bottom), master any_hull (excl. wheels), and 4 wheels."""
+    zero_a = np.zeros((1, ACT_DIM), dtype=np.float32)
+
+    # 1. Resting upright on floor: all 4 wheels touch, NO hull collision
+    cfg_rest = SimConfig(spawn_pos=(0.0, 0.65, 0.0), max_episode_steps=200)
+    sim = RocketCarSim(1, WorldGeometry.flat_platform(), config=cfg_rest, seed=0, auto_reset=False)
+    for _ in range(40):
+        sim.step(zero_a)
+    assert np.all(sim.wheel_contact[0] == 1.0)
+    assert np.all(sim.hull_collision[0] == 0.0)
+    assert np.all(sim.obs[0, 43:50] == 0.0)
+    assert sim.hull_collision_t.data_ptr() == sim.hull_collision.ctypes.data
+
+    def hit_case(world: WorldGeometry, pos, vel, quat=(1.0, 0.0, 0.0, 0.0)):
+        c = SimConfig(spawn_pos=pos, gravity=0.0, linear_drag=0.0, angular_drag=0.0, fall_y_threshold=-100.0)
+        s = RocketCarSim(1, world, config=c, seed=0, auto_reset=False)
+        s.quat[0] = np.array(quat, dtype=np.float32)
+        s.vel[0] = np.array(vel, dtype=np.float32)
+        s.step(zero_a)
+        assert np.array_equal(s.obs[0, 43:50], s.hull_collision[0])
+        return s.hull_collision[0].copy()
+
+    # 2. Front (+Z) wall hit -> index 0 (front) + index 6 (any_hull)
+    w_front = WorldGeometry().add_box((0.0, 0.0, 3.0), (5.0, 5.0, 0.5))  # face at z=2.5
+    hc = hit_case(w_front, (0.0, 0.0, 0.25), (0.0, 0.0, 20.0))
+    assert hc[0] == 1.0 and hc[6] == 1.0 and hc[1] == 0.0
+
+    # 3. Back (-Z) wall hit -> index 1 (back) + index 6 (any_hull)
+    w_back = WorldGeometry().add_box((0.0, 0.0, -3.0), (5.0, 5.0, 0.5))  # face at z=-2.5
+    hc = hit_case(w_back, (0.0, 0.0, -0.25), (0.0, 0.0, -20.0))
+    assert hc[1] == 1.0 and hc[6] == 1.0 and hc[0] == 0.0
+
+    # 4. Left (+X) wall hit -> index 2 (left) + index 6 (any_hull)
+    w_left = WorldGeometry().add_box((1.5, 0.0, 0.0), (0.5, 5.0, 5.0))  # face at x=1.0
+    hc = hit_case(w_left, (0.0, 0.0, 0.0), (20.0, 0.0, 0.0))
+    assert hc[2] == 1.0 and hc[6] == 1.0 and hc[3] == 0.0
+
+    # 5. Right (-X) wall hit -> index 3 (right) + index 6 (any_hull)
+    w_right = WorldGeometry().add_box((-1.5, 0.0, 0.0), (0.5, 5.0, 5.0))  # face at x=-1.0
+    hc = hit_case(w_right, (0.0, 0.0, 0.0), (-20.0, 0.0, 0.0))
+    assert hc[3] == 1.0 and hc[6] == 1.0 and hc[2] == 0.0
+
+    # 6. Top (+Y roof) ceiling hit -> index 4 (top) + index 6 (any_hull)
+    w_top = WorldGeometry().add_box((0.0, 1.3, 0.0), (5.0, 0.5, 5.0))  # bottom face at y=0.8
+    hc = hit_case(w_top, (0.0, 0.0, 0.0), (0.0, 20.0, 0.0))
+    assert hc[4] == 1.0 and hc[6] == 1.0 and hc[5] == 0.0
+
+    # 7. Bottom (-Y belly) floor slam -> index 5 (bottom) + index 6 (any_hull)
+    w_bot = WorldGeometry().add_box((0.0, -0.9, 0.0), (5.0, 0.5, 5.0))  # top face at y=-0.4
+    hc = hit_case(w_bot, (0.0, 0.0, 0.0), (0.0, -20.0, 0.0))
+    assert hc[5] == 1.0 and hc[6] == 1.0 and hc[4] == 0.0

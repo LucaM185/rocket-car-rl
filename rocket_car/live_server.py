@@ -71,6 +71,7 @@ async def run_server(host: str, port: int, arena: str) -> None:
                     "wheel_spin": sim.wheel_spin[0].tolist(),
                     "wheel_steer": sim.wheel_steer[0].tolist(),
                     "wheel_contact": sim.wheel_contact[0].tolist(),
+                    "hull_collision": sim.hull_collision[0].tolist(),
                     "thrusters": sim.thruster_level[0].tolist(),
                     "suction": float(sim.suction_strength[0]),
                     "suction_normal": sim.suction_normal[0].tolist(),
