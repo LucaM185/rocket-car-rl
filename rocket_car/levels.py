@@ -1,0 +1,819 @@
+"""Level definitions, curriculum scaling, fixed success functions, and shaped rewards.
+
+IMPORTANT:
+- Every level's `check_success()` is FIXED code representing the true objective.
+- Reward weights (`reward_weights`) steer learning behavior ONLY and can be tuned by the LLM.
+- Every reward term is returned separately for diagnostics and HTML reports.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Any, Callable
+import numpy as np
+
+from .config import SimConfig
+from .sim import RocketCarSim
+from .world import WorldGeometry
+
+
+@dataclass(frozen=True)
+class WeightBound:
+    low: float
+    high: float
+    default: float
+    description: str = ""
+
+
+@dataclass
+class LevelState:
+    """Per-car episode tracking state used by level reward & fixed success functions."""
+
+    num_cars: int
+    prev_dist: np.ndarray = field(init=False)
+    cum_pitch: np.ndarray = field(init=False)
+    cum_roll: np.ndarray = field(init=False)
+    prev_up_y: np.ndarray = field(init=False)
+    max_height: np.ndarray = field(init=False)
+    airborne_ever: np.ndarray = field(init=False)
+    passed_gate: np.ndarray = field(init=False)
+    ceiling_held_steps: np.ndarray = field(init=False)
+    stable_land_steps: np.ndarray = field(init=False)
+    crashed_ever: np.ndarray = field(init=False)
+    side_at_gate: np.ndarray = field(init=False)
+    start_pos: np.ndarray = field(init=False)
+    sim_time: np.ndarray = field(init=False)
+    # Optional dynamic box indices for overtake traffic
+    traffic_t: float = 0.0
+
+    def __post_init__(self) -> None:
+        n = self.num_cars
+        self.prev_dist = np.zeros(n, dtype=np.float32)
+        self.cum_pitch = np.zeros(n, dtype=np.float32)
+        self.cum_roll = np.zeros(n, dtype=np.float32)
+        self.prev_up_y = np.ones(n, dtype=np.float32)
+        self.max_height = np.zeros(n, dtype=np.float32)
+        self.airborne_ever = np.zeros(n, dtype=np.bool_)
+        self.passed_gate = np.zeros(n, dtype=np.bool_)
+        self.ceiling_held_steps = np.zeros(n, dtype=np.int32)
+        self.stable_land_steps = np.zeros(n, dtype=np.int32)
+        self.crashed_ever = np.zeros(n, dtype=np.bool_)
+        self.side_at_gate = np.zeros(n, dtype=np.bool_)
+        self.start_pos = np.zeros((n, 3), dtype=np.float32)
+        self.sim_time = np.zeros(n, dtype=np.float32)
+
+    def reset_mask(self, mask: np.ndarray, pos: np.ndarray, goal: np.ndarray) -> None:
+        if not np.any(mask):
+            return
+        d = np.linalg.norm(pos[mask] - goal[None, :], axis=1).astype(np.float32)
+        self.prev_dist[mask] = d
+        self.cum_pitch[mask] = 0.0
+        self.cum_roll[mask] = 0.0
+        self.prev_up_y[mask] = 1.0
+        self.max_height[mask] = pos[mask, 1]
+        self.airborne_ever[mask] = False
+        self.passed_gate[mask] = False
+        self.ceiling_held_steps[mask] = 0
+        self.stable_land_steps[mask] = 0
+        self.crashed_ever[mask] = False
+        self.side_at_gate[mask] = False
+        self.start_pos[mask] = pos[mask]
+        self.sim_time[mask] = 0.0
+
+
+def _body_up_y(quat: np.ndarray) -> np.ndarray:
+    """World Y component of body +Y axis for quat [N, 4] = (w, x, y, z)."""
+    qx = quat[:, 1]
+    qz = quat[:, 3]
+    return 1.0 - 2.0 * (qx * qx + qz * qz)
+
+
+def _body_right_y(quat: np.ndarray) -> np.ndarray:
+    """World Y component of body +X axis (|ry| ~ 1 when car is on its side)."""
+    qw = quat[:, 0]
+    qx = quat[:, 1]
+    qy = quat[:, 2]
+    qz = quat[:, 3]
+    return 2.0 * (qx * qy + qw * qz)
+
+
+def _is_upright_stable(sim: RocketCarSim, up_y_min: float = 0.85, max_speed: float = 6.0) -> np.ndarray:
+    up_y = _body_up_y(sim.quat)
+    n_wheels = np.sum(sim.wheel_contact > 0.5, axis=1)
+    speed = np.linalg.norm(sim.vel, axis=1)
+    ang = np.linalg.norm(sim.angvel, axis=1)
+    return (up_y >= up_y_min) & (n_wheels >= 3) & (speed <= max_speed) & (ang <= 2.5)
+
+
+class LevelEnv:
+    """Wraps RocketCarSim with fixed objective success checks, shaped rewards, and curriculum."""
+
+    def __init__(
+        self,
+        level_name: str,
+        num_cars: int,
+        seed: int = 42,
+        difficulty: float = 0.0,
+        reward_weights: dict[str, float] | None = None,
+    ) -> None:
+        if level_name not in LEVEL_SPECS:
+            raise ValueError(f"Unknown level '{level_name}'. Available: {list(LEVEL_SPECS)}")
+        self.level_name = level_name
+        self.spec = LEVEL_SPECS[level_name]
+        self.num_cars = int(num_cars)
+        self.seed = int(seed)
+        self.difficulty = float(np.clip(difficulty, 0.0, 1.0))
+
+        self.reward_weights = self.spec.default_weights()
+        if reward_weights is not None:
+            for k, v in reward_weights.items():
+                if k in self.reward_weights:
+                    self.reward_weights[k] = float(v)
+
+        self.world, self.config = self.spec.build_world(self.difficulty)
+        self.sim = RocketCarSim(
+            num_cars=self.num_cars,
+            world=self.world,
+            config=self.config,
+            seed=self.seed,
+            auto_reset=True,
+        )
+        self.goal_np = np.array(self.config.goal_pos, dtype=np.float32)
+        self.state = LevelState(self.num_cars)
+        # Rolling episode outcome buffers (for metrics & outcome clustering)
+        self.ep_successes: list[float] = []
+        self.ep_returns: list[float] = []
+        self.cur_return = np.zeros(self.num_cars, dtype=np.float32)
+        self.reset(seed=self.seed)
+
+    def set_difficulty(self, difficulty: float) -> None:
+        """Rebuild world geometry smoothly at new curriculum difficulty (keeps weights)."""
+        new_d = float(np.clip(difficulty, 0.0, 1.0))
+        if abs(new_d - self.difficulty) < 0.02:
+            return
+        self.difficulty = new_d
+        self.world, self.config = self.spec.build_world(self.difficulty)
+        self.sim = RocketCarSim(
+            num_cars=self.num_cars,
+            world=self.world,
+            config=self.config,
+            seed=self.seed,
+            auto_reset=True,
+        )
+        self.goal_np = np.array(self.config.goal_pos, dtype=np.float32)
+        self.reset()
+
+    def reset(self, seed: int | None = None) -> np.ndarray:
+        if seed is not None:
+            self.seed = int(seed)
+        obs = self.sim.reset(seed=self.seed)
+        all_mask = np.ones(self.num_cars, dtype=np.bool_)
+        self.state.reset_mask(all_mask, self.sim.pos, self.goal_np)
+        self.state.traffic_t = 0.0
+        self.cur_return.fill(0.0)
+        return obs
+
+    def _update_dynamic_traffic(self) -> None:
+        """Move truck & oncoming bus OBBs in level8_overtake without reallocating."""
+        if self.level_name != "level8_overtake":
+            return
+        dt = 1.0 / self.config.policy_hz
+        self.state.traffic_t += dt
+        t = self.state.traffic_t
+        bc = self.sim._geom["box_center"]
+        # Index 1: slow truck with trailer in right lane (x=0, moving +Z at 5 m/s, wraps)
+        # Index 2: oncoming bus in left lane (x=+4.2, moving -Z at 10 m/s, wraps)
+        if bc.shape[0] >= 3:
+            truck_z = 16.0 + (t * 5.0) % 45.0
+            bus_z = 68.0 - (t * 10.0) % 68.0
+            bc[1, 2] = np.float32(truck_z)
+            bc[2, 2] = np.float32(bus_z)
+
+    def step(
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        """Step simulator and compute (obs, reward, terminated, truncated, info).
+
+        `info` contains `success` (bool[N]), `reward_terms` (mean scalar per term),
+        and `features` (final state summary for any cars that finished this step).
+        """
+        self._update_dynamic_traffic()
+
+        # Capture pre-step state before auto-reset overwrites finished cars
+        pre_pos = self.sim.pos.copy()
+        pre_vel = self.sim.vel.copy()
+        pre_quat = self.sim.quat.copy()
+        pre_ang = self.sim.angvel.copy()
+        pre_wc = self.sim.wheel_contact.copy()
+        pre_suc = self.sim.suction_strength.copy()
+
+        # Temporarily disable auto_reset so we can compute exact terminal reward/success on final pose
+        prev_ar = self.sim.auto_reset
+        self.sim.auto_reset = False
+        obs, _, raw_term, raw_trunc = self.sim.step(actions)
+        self.sim.auto_reset = prev_ar
+
+        pos = self.sim.pos
+        vel = self.sim.vel
+        quat = self.sim.quat
+        ang = self.sim.angvel
+        dt = float(1.0 / self.config.policy_hz)
+        st = self.state
+        st.sim_time += dt
+
+        # Detect NaNs / falls from simulator termination flag
+        nan_mask = ~np.all(np.isfinite(pos), axis=1) | ~np.all(np.isfinite(vel), axis=1) | ~np.all(np.isfinite(quat), axis=1)
+        fell_mask = (pos[:, 1] < self.config.fall_y_threshold) | nan_mask
+
+        # Update tracking metrics
+        up_y = _body_up_y(quat)
+        n_wheels = np.sum(self.sim.wheel_contact > 0.5, axis=1)
+        st.max_height = np.maximum(st.max_height, pos[:, 1])
+        st.airborne_ever |= (n_wheels == 0) & (pos[:, 1] > 1.2)
+        st.cum_pitch += ang[:, 0] * dt
+        st.cum_roll += ang[:, 2] * dt
+        st.prev_up_y = up_y
+
+        # Evaluate FIXED success function & per-term shaped reward
+        rew, terms, level_success, level_fail = self.spec.compute_reward_and_success(
+            self, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions
+        )
+        rew = np.where(np.isfinite(rew), rew, np.float32(-10.0)).astype(np.float32)
+
+        terminated = level_success | level_fail | fell_mask
+        truncated = (~terminated) & (self.sim.step_count >= self.config.max_episode_steps)
+        done = terminated | truncated
+
+        self.cur_return += rew
+        finished_indices = np.nonzero(done)[0]
+        finished_features: list[dict[str, float]] = []
+
+        if finished_indices.size > 0:
+            for idx in finished_indices:
+                self.ep_successes.append(float(level_success[idx]))
+                self.ep_returns.append(float(self.cur_return[idx]))
+                finished_features.append(
+                    {
+                        "final_x": float(pos[idx, 0]),
+                        "final_y": float(pos[idx, 1]),
+                        "final_z": float(pos[idx, 2]),
+                        "dist_goal": float(np.linalg.norm(pos[idx] - self.goal_np)),
+                        "dist_start": float(np.linalg.norm(pos[idx] - st.start_pos[idx])),
+                        "max_height": float(st.max_height[idx]),
+                        "pitch_deg": float(math.degrees(abs(st.cum_pitch[idx]))),
+                        "roll_deg": float(math.degrees(abs(st.cum_roll[idx]))),
+                        "up_y": float(up_y[idx]),
+                        "speed": float(np.linalg.norm(vel[idx])),
+                        "ceiling_s": float(st.ceiling_held_steps[idx] * dt),
+                        "success": float(level_success[idx]),
+                        "fell": float(fell_mask[idx]),
+                        "steps": float(self.sim.step_count[idx]),
+                    }
+                )
+            if len(self.ep_successes) > 2000:
+                self.ep_successes = self.ep_successes[-2000:]
+                self.ep_returns = self.ep_returns[-2000:]
+
+            # Reset ONLY finished cars in place without disturbing running cars
+            self._partial_reset(done)
+
+        info = {
+            "success": level_success,
+            "failed": level_fail | fell_mask,
+            "reward_terms": {k: float(np.mean(v)) for k, v in terms.items()},
+            "finished_features": finished_features,
+            "done_count": int(finished_indices.size),
+        }
+        return self.sim.obs, rew, terminated, truncated, info
+
+    def _partial_reset(self, mask: np.ndarray) -> None:
+        """Reset cars where mask is True using deterministic per-car RNG stream."""
+        idxs = np.nonzero(mask)[0]
+        if idxs.size == 0:
+            return
+        cfg = self.config
+        rng_vals = (self.sim.rng_state[idxs, 0].astype(np.float32) / np.float32(2**32)) * 2.0 - 1.0
+        rng_vals2 = (self.sim.rng_state[idxs, 1].astype(np.float32) / np.float32(2**32)) * 2.0 - 1.0
+        rng_vals3 = (self.sim.rng_state[idxs, 2].astype(np.float32) / np.float32(2**32)) * 2.0 - 1.0
+        # Advance simple LCG mix on those slots so subsequent resets differ deterministically
+        self.sim.rng_state[idxs, 0] = (self.sim.rng_state[idxs, 0] * np.uint32(1664525) + np.uint32(1013904223))
+        self.sim.rng_state[idxs, 1] = (self.sim.rng_state[idxs, 1] * np.uint32(22695477) + np.uint32(1))
+        self.sim.rng_state[idxs, 2] = (self.sim.rng_state[idxs, 2] * np.uint32(1103515245) + np.uint32(12345))
+
+        sx, sy, sz = cfg.spawn_pos
+        self.sim.pos[idxs, 0] = sx + rng_vals * cfg.spawn_pos_noise
+        self.sim.pos[idxs, 1] = sy
+        self.sim.pos[idxs, 2] = sz + rng_vals2 * cfg.spawn_pos_noise
+
+        yaw = rng_vals3 * cfg.spawn_yaw_noise
+        self.sim.quat[idxs, 0] = np.cos(0.5 * yaw)
+        self.sim.quat[idxs, 1] = 0.0
+        self.sim.quat[idxs, 2] = np.sin(0.5 * yaw)
+        self.sim.quat[idxs, 3] = 0.0
+
+        self.sim.vel[idxs] = 0.0
+        self.sim.angvel[idxs] = 0.0
+        self.sim.wheel_comp[idxs] = 0.0
+        self.sim.wheel_contact[idxs] = 0.0
+        self.sim.wheel_spin[idxs] = 0.0
+        self.sim.wheel_steer[idxs] = 0.0
+        self.sim.suction_strength[idxs] = 0.0
+        self.sim.suction_normal[idxs] = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        self.sim.thruster_level[idxs] = 0.0
+        self.sim.prev_action[idxs] = 0.0
+        self.sim.step_count[idxs] = 0
+        self.sim.terminated[idxs] = False
+        self.sim.truncated[idxs] = False
+        self.sim.done[idxs] = False
+
+        # Recompute goal & pose portion of obs quickly (full rays update next step)
+        self.sim.obs[idxs, :6] = 0.0
+        self.sim.obs[idxs, 6] = 0.0
+        self.sim.obs[idxs, 7] = -1.0
+        self.sim.obs[idxs, 8] = 0.0
+        self.sim.obs[idxs, 12] = np.float32(sy / 20.0)
+        self.sim.obs[idxs, 13:27] = 0.0
+
+        self.state.reset_mask(mask, self.sim.pos, self.goal_np)
+        self.cur_return[idxs] = 0.0
+
+
+@dataclass(frozen=True)
+class LevelSpec:
+    name: str
+    objective_text: str
+    weight_bounds: dict[str, WeightBound]
+    build_world: Callable[[float], tuple[WorldGeometry, SimConfig]]
+    compute_reward_and_success: Callable[..., tuple[np.ndarray, dict[str, np.ndarray], np.ndarray, np.ndarray]]
+
+    def default_weights(self) -> dict[str, float]:
+        return {k: v.default for k, v in self.weight_bounds.items()}
+
+
+# ---------------------------------------------------------------------------
+# Level 1: Drive to the light
+# ---------------------------------------------------------------------------
+def _build_level1(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=36.0, length=80.0, thickness=1.0)
+    goal_z = 22.0 + 18.0 * difficulty
+    goal_x = 0.0 if difficulty < 0.2 else 6.0 * difficulty * math.sin(1.7)
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=1.5,
+        spawn_yaw_noise=0.4 + 0.5 * difficulty,
+        goal_pos=(goal_x, 0.72, goal_z),
+        goal_radius=3.2,
+        max_episode_steps=240,
+    )
+    return w, cfg
+
+
+def _rew_level1(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    dist = np.linalg.norm(pos - env.goal_np[None, :], axis=1).astype(np.float32)
+    delta_dist = env.state.prev_dist - dist
+    env.state.prev_dist = dist
+
+    success = (dist <= env.config.goal_radius) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_time + r_succ + r_fall + r_ctrl
+    terms = {"progress": r_prog, "time": r_time, "success": r_succ, "fall": r_fall, "ctrl": r_ctrl}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 2: Jump a wall and land
+# ---------------------------------------------------------------------------
+def _build_level2(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=30.0, length=80.0, thickness=1.0)
+    wall_h = 1.6 + 2.6 * difficulty  # 1.6 m -> 4.2 m
+    w.add_box(center=(0.0, 0.5 * wall_h, 16.0), half_extents=(14.0, 0.5 * wall_h, 0.35))
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=0.5,
+        spawn_yaw_noise=0.1,
+        goal_pos=(0.0, 0.72, 32.0),
+        goal_radius=4.5,
+        max_episode_steps=300,
+    )
+    return w, cfg
+
+
+def _rew_level2(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    dist = np.linalg.norm(pos - env.goal_np[None, :], axis=1).astype(np.float32)
+    delta_dist = env.state.prev_dist - dist
+    env.state.prev_dist = dist
+
+    wall_h = 1.6 + 2.6 * env.difficulty
+    over_wall = (pre_pos[:, 2] < 16.0) & (pos[:, 2] >= 16.0) & (pos[:, 1] > wall_h + 0.3)
+    env.state.passed_gate |= over_wall
+    stable = _is_upright_stable(env.sim, up_y_min=0.85, max_speed=10.0) & env.state.passed_gate
+    env.state.stable_land_steps = np.where(stable, env.state.stable_land_steps + 1, 0)
+
+    success = (env.state.stable_land_steps >= 10) & (pos[:, 2] > 20.0) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    # Capped height bonus only before passing wall (prevents flying off forever)
+    height_cap = np.minimum(pos[:, 1], wall_h + 2.5)
+    before_wall = (~env.state.passed_gate).astype(np.float32)
+    r_prog = wt["w_progress"] * delta_dist
+    r_height = wt["w_height"] * height_cap * before_wall * 0.02
+    r_gate = wt["w_gate"] * over_wall.astype(np.float32)
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    rew = r_prog + r_height + r_gate + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "height": r_height, "gate": r_gate, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 3: Flip — take off, rotate once, land upright near the start
+# ---------------------------------------------------------------------------
+def _build_level3(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=44.0, length=44.0, thickness=1.0)
+    # Shift floor center to z=0 for flip
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(22.0, 0.5, 22.0))
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        spawn_pos_noise=0.25,
+        spawn_yaw_noise=0.05,
+        goal_pos=(0.0, 0.72, 0.0),
+        goal_radius=6.0 - 2.0 * difficulty,  # 6m -> 4m near start
+        max_episode_steps=210,  # 7 seconds
+    )
+    return w, cfg
+
+
+def _rew_level3(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    ang = env.sim.angvel
+    up_y = _body_up_y(env.sim.quat)
+    dt = float(1.0 / env.config.policy_hz)
+
+    rot_rad = np.maximum(np.abs(env.state.cum_pitch), np.abs(env.state.cum_roll))
+    # Target rotation 2*pi (360 deg). Fixed success: rotated >= 300 deg, airborne, landed upright near start & held 12 ticks.
+    flipped_enough = rot_rad >= (math.radians(300.0))
+    dist_start = np.linalg.norm(pos - env.state.start_pos, axis=1).astype(np.float32)
+    near_start = dist_start <= env.config.goal_radius
+
+    landed_stable = _is_upright_stable(env.sim, up_y_min=0.82, max_speed=8.0) & flipped_enough & env.state.airborne_ever & near_start
+    env.state.stable_land_steps = np.where(landed_stable, env.state.stable_land_steps + 1, 0)
+
+    success = (env.state.stable_land_steps >= 12) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    # Progress toward 2*pi rotation (capped at 2*pi so spinning forever doesn't farm reward)
+    prev_rot = np.minimum(rot_rad - np.maximum(np.abs(ang[:, 0]), np.abs(ang[:, 2])) * dt, 2.0 * math.pi)
+    cur_rot = np.minimum(rot_rad, 2.0 * math.pi)
+    d_rot = np.maximum(0.0, cur_rot - np.maximum(0.0, prev_rot))
+
+    # Capped height bonus while airborne & before completing flip
+    h_cap = np.minimum(np.maximum(0.0, pos[:, 1] - 0.8), 6.0)
+    r_height = wt["w_height"] * h_cap * (~flipped_enough).astype(np.float32) * 0.04
+    r_rot = wt["w_rot"] * d_rot
+    r_upright = wt["w_upright"] * np.maximum(0.0, up_y) * flipped_enough.astype(np.float32) * 0.15
+    r_near = -wt["w_dist"] * dist_start * 0.02
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist_start, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_height + r_rot + r_upright + r_near + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "height": r_height,
+        "rot": r_rot,
+        "upright": r_upright,
+        "dist": r_near,
+        "success": r_succ,
+        "fall": r_fall,
+        "time": r_time,
+        "ctrl": r_ctrl,
+    }
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 4: Fly through a shrinking hole
+# ---------------------------------------------------------------------------
+def _build_level4(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=36.0, length=80.0, thickness=1.0)
+    # Wall at z=20 with rectangular hole centered at (0, 4.5, 20)
+    hole_hw = 3.2 - 1.8 * difficulty   # half-width: 3.2m -> 1.4m (car half-width ~0.96m)
+    hole_hh = 2.6 - 1.6 * difficulty   # half-height: 2.6m -> 1.0m (car half-height ~0.55m)
+    hole_y = 4.5
+    wall_z = 20.0
+    wall_t = 0.4
+    # Left panel
+    w.add_box(center=(-(hole_hw + 8.0), 6.0, wall_z), half_extents=(8.0, 6.0, wall_t))
+    # Right panel
+    w.add_box(center=(+(hole_hw + 8.0), 6.0, wall_z), half_extents=(8.0, 6.0, wall_t))
+    # Bottom panel
+    bot_h = hole_y - hole_hh
+    w.add_box(center=(0.0, 0.5 * bot_h, wall_z), half_extents=(hole_hw, 0.5 * bot_h, wall_t))
+    # Top panel
+    top_y0 = hole_y + hole_hh
+    w.add_box(center=(0.0, top_y0 + 3.0, wall_z), half_extents=(hole_hw, 3.0, wall_t))
+    cfg = SimConfig(
+        spawn_pos=(0.0, 0.72, 0.0),
+        goal_pos=(0.0, 0.72, 34.0),
+        goal_radius=4.5,
+        max_episode_steps=300,
+    )
+    return w, cfg
+
+
+def _rew_level4(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    hole_hw = 3.2 - 1.8 * env.difficulty
+    hole_hh = 2.6 - 1.6 * env.difficulty
+    hole_center = np.array([0.0, 4.5, 20.0], dtype=np.float32)
+
+    crossed = (pre_pos[:, 2] < 20.0) & (pos[:, 2] >= 20.0)
+    in_hole = crossed & (np.abs(pos[:, 0]) < hole_hw + 0.1) & (np.abs(pos[:, 1] - 4.5) < hole_hh + 0.1)
+    env.state.passed_gate |= in_hole
+
+    target = np.where(env.state.passed_gate[:, None], env.goal_np[None, :], hole_center[None, :])
+    dist = np.linalg.norm(pos - target, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    stable = _is_upright_stable(env.sim, up_y_min=0.82, max_speed=12.0) & env.state.passed_gate
+    env.state.stable_land_steps = np.where(stable, env.state.stable_land_steps + 1, 0)
+    success = (env.state.stable_land_steps >= 10) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_gate = wt["w_gate"] * in_hole.astype(np.float32)
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    rew = r_prog + r_gate + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "gate": r_gate, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 5: Fly through a vertical slit (fits only on its side)
+# ---------------------------------------------------------------------------
+def _build_level5(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=36.0, length=80.0, thickness=1.0)
+    slit_hw = 1.35 - 0.50 * difficulty  # 1.35m -> 0.85m (smaller than car width 1.92m, fits car height 1.07m on side!)
+    slit_hh = 2.8
+    slit_y = 4.5
+    wall_z = 20.0
+    wall_t = 0.35
+    w.add_box(center=(-(slit_hw + 8.0), 6.0, wall_z), half_extents=(8.0, 6.0, wall_t))
+    w.add_box(center=(+(slit_hw + 8.0), 6.0, wall_z), half_extents=(8.0, 6.0, wall_t))
+    bot_h = slit_y - slit_hh
+    w.add_box(center=(0.0, 0.5 * bot_h, wall_z), half_extents=(slit_hw, 0.5 * bot_h, wall_t))
+    w.add_box(center=(0.0, slit_y + slit_hh + 3.0, wall_z), half_extents=(slit_hw, 3.0, wall_t))
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 0.0), goal_pos=(0.0, 0.72, 34.0), goal_radius=4.5, max_episode_steps=300)
+    return w, cfg
+
+
+def _rew_level5(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    slit_hw = 1.35 - 0.50 * env.difficulty
+    slit_center = np.array([0.0, 4.5, 20.0], dtype=np.float32)
+
+    right_y = np.abs(_body_right_y(env.sim.quat))  # ~1 when rolled 90 deg on side
+    crossed = (pre_pos[:, 2] < 20.0) & (pos[:, 2] >= 20.0)
+    in_slit = crossed & (np.abs(pos[:, 0]) < slit_hw + 0.1) & (np.abs(pos[:, 1] - 4.5) < 2.9)
+    env.state.passed_gate |= in_slit
+    env.state.side_at_gate |= in_slit & (right_y > 0.75)
+
+    target = np.where(env.state.passed_gate[:, None], env.goal_np[None, :], slit_center[None, :])
+    dist = np.linalg.norm(pos - target, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    stable = _is_upright_stable(env.sim, up_y_min=0.80, max_speed=12.0) & env.state.passed_gate
+    env.state.stable_land_steps = np.where(stable, env.state.stable_land_steps + 1, 0)
+    success = (env.state.stable_land_steps >= 10) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_roll = wt["w_roll"] * right_y * (~env.state.passed_gate).astype(np.float32) * (pos[:, 2] > 8.0).astype(np.float32) * 0.15
+    r_gate = wt["w_gate"] * in_slit.astype(np.float32)
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    rew = r_prog + r_roll + r_gate + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "roll": r_roll, "gate": r_gate, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 6: Stick to the ceiling, then come back down and land
+# ---------------------------------------------------------------------------
+def _build_level6(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=36.0, length=80.0, thickness=1.0)
+    ceil_y = 6.5 + 2.0 * difficulty  # bottom face of ceiling slab
+    w.add_box(center=(0.0, ceil_y + 0.5, 20.0), half_extents=(14.0, 0.5, 16.0))
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 0.0), goal_pos=(0.0, 0.72, 32.0), goal_radius=5.0, max_episode_steps=360)
+    return w, cfg
+
+
+def _rew_level6(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    up_y = _body_up_y(env.sim.quat)
+    ceil_y = 6.5 + 2.0 * env.difficulty
+    on_ceiling = (pos[:, 1] > ceil_y - 1.5) & (up_y < -0.6) & (env.sim.suction_strength > 0.3)
+    env.state.ceiling_held_steps += on_ceiling.astype(np.int32)
+    touched_ceiling = env.state.ceiling_held_steps >= 15
+
+    stable_floor = _is_upright_stable(env.sim, up_y_min=0.85, max_speed=10.0) & (pos[:, 1] < 2.0) & touched_ceiling
+    env.state.stable_land_steps = np.where(stable_floor, env.state.stable_land_steps + 1, 0)
+    success = (env.state.stable_land_steps >= 10) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    dist_goal = np.linalg.norm(pos - env.goal_np[None, :], axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist_goal, -5.0, 5.0)
+    env.state.prev_dist = dist_goal
+
+    r_ceil = wt["w_ceiling"] * on_ceiling.astype(np.float32) * 0.5
+    r_height = wt["w_height"] * np.minimum(pos[:, 1], ceil_y) * (~touched_ceiling).astype(np.float32) * 0.03
+    r_prog = wt["w_progress"] * delta_dist * touched_ceiling.astype(np.float32)
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist_goal, -wt["w_time"])
+    rew = r_ceil + r_height + r_prog + r_succ + r_fall + r_time
+    terms = {"ceiling": r_ceil, "height": r_height, "progress": r_prog, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 7: Land in the only free parking spot
+# ---------------------------------------------------------------------------
+def _build_level7(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=36.0, length=80.0, thickness=1.0)
+    # Row of parked vehicles at z=24 leaving only the center slot free (shrinks with difficulty)
+    slot_hw = 2.6 - 0.9 * difficulty  # 2.6m -> 1.7m
+    w.add_box(center=(-(slot_hw + 2.5), 1.0, 24.0), half_extents=(1.3, 1.0, 2.8))
+    w.add_box(center=(+(slot_hw + 2.5), 1.0, 24.0), half_extents=(1.3, 1.0, 2.8))
+    w.add_box(center=(-(slot_hw + 6.5), 1.0, 24.0), half_extents=(1.3, 1.0, 2.8))
+    w.add_box(center=(+(slot_hw + 6.5), 1.0, 24.0), half_extents=(1.3, 1.0, 2.8))
+    # Back curb
+    w.add_box(center=(0.0, 0.7, 28.0), half_extents=(12.0, 0.7, 0.35))
+    cfg = SimConfig(spawn_pos=(0.0, 3.5, 4.0), goal_pos=(0.0, 0.72, 24.0), goal_radius=slot_hw, max_episode_steps=270)
+    return w, cfg
+
+
+def _rew_level7(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    slot_hw = 2.6 - 0.9 * env.difficulty
+    dist = np.linalg.norm(pos - env.goal_np[None, :], axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    in_slot = (np.abs(pos[:, 0]) <= slot_hw) & (np.abs(pos[:, 2] - 24.0) <= 3.0) & (pos[:, 1] < 2.0)
+    parked = in_slot & _is_upright_stable(env.sim, up_y_min=0.90, max_speed=2.5)
+    env.state.stable_land_steps = np.where(parked, env.state.stable_land_steps + 1, 0)
+    success = (env.state.stable_land_steps >= 15) & (~fell_mask)
+    fail = np.zeros_like(success)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_slot = wt["w_slot"] * in_slot.astype(np.float32) * 0.25
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    rew = r_prog + r_slot + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "slot": r_slot, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 8: Overtake a truck without hitting the oncoming bus
+# ---------------------------------------------------------------------------
+def _build_level8(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    w = WorldGeometry.flat_platform(width=18.0, length=110.0, thickness=1.0)
+    # Index 1: slow truck with trailer (right lane x=0)
+    w.add_box(center=(0.0, 1.8, 16.0), half_extents=(1.35, 1.8, 5.5), flags=1)
+    # Index 2: oncoming bus (left lane x=+4.2)
+    w.add_box(center=(4.2, 1.6, 68.0), half_extents=(1.35, 1.6, 4.5), flags=2)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, -10.0), goal_pos=(0.0, 0.72, 52.0 + 12.0 * difficulty), goal_radius=4.5, max_episode_steps=300)
+    return w, cfg
+
+
+def _rew_level8(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    bc = env.sim._geom["box_center"]
+    dist = np.linalg.norm(pos - env.goal_np[None, :], axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    truck_z = float(bc[1, 2]) if bc.shape[0] >= 2 else 16.0
+    bus_z = float(bc[2, 2]) if bc.shape[0] >= 3 else 68.0
+    hit_truck = (np.abs(pos[:, 0] - 0.0) < 2.2) & (np.abs(pos[:, 2] - truck_z) < 6.8) & (pos[:, 1] < 3.6)
+    hit_bus = (np.abs(pos[:, 0] - 4.2) < 2.2) & (np.abs(pos[:, 2] - bus_z) < 5.8) & (pos[:, 1] < 3.4)
+    crashed = hit_truck | hit_bus
+    env.state.crashed_ever |= crashed
+
+    overtook = pos[:, 2] > truck_z + 7.5
+    success = (dist <= env.config.goal_radius) & overtook & (~env.state.crashed_ever) & (~fell_mask)
+    fail = crashed
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_crash = -wt["w_crash"] * crashed.astype(np.float32)
+    r_succ = wt["w_success"] * success.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    rew = r_prog + r_crash + r_succ + r_fall + r_time
+    terms = {"progress": r_prog, "crash": r_crash, "success": r_succ, "fall": r_fall, "time": r_time}
+    return rew, terms, success, fail
+
+
+_STD_BOUNDS = {
+    "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
+    "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
+    "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+    "w_time": WeightBound(0.0, 0.05, 0.005, "Per-step time cost"),
+    "w_ctrl": WeightBound(0.0, 0.05, 0.002, "Action magnitude penalty"),
+}
+
+LEVEL_SPECS: dict[str, LevelSpec] = {
+    "level1_drive": LevelSpec(
+        name="level1_drive",
+        objective_text="Drive quickly and cleanly to the glowing goal light on the flat platform.",
+        weight_bounds=_STD_BOUNDS,
+        build_world=_build_level1,
+        compute_reward_and_success=_rew_level1,
+    ),
+    "level2_wall_jump": LevelSpec(
+        name="level2_wall_jump",
+        objective_text="Jump over the thin wall using thrusters and land stably upright on the far side toward the goal.",
+        weight_bounds={**_STD_BOUNDS, "w_height": WeightBound(0.0, 5.0, 1.0, "Capped pre-wall height bonus"), "w_gate": WeightBound(0.0, 20.0, 6.0, "Clearing wall bonus")},
+        build_world=_build_level2,
+        compute_reward_and_success=_rew_level2,
+    ),
+    "level3_flip": LevelSpec(
+        name="level3_flip",
+        objective_text="Take off from the platform, perform a full 360-degree flip in the air, land upright near the start, and stay stable.",
+        weight_bounds={
+            "w_height": WeightBound(0.0, 6.0, 2.0, "Capped takeoff height bonus before flip completes"),
+            "w_rot": WeightBound(0.5, 10.0, 3.0, "Progress reward per radian of flip rotation (capped at 2*pi)"),
+            "w_upright": WeightBound(0.0, 6.0, 2.0, "Upright alignment reward after completing flip"),
+            "w_dist": WeightBound(0.0, 4.0, 0.5, "Penalty for drifting far from start"),
+            "w_success": WeightBound(5.0, 60.0, 25.0, "Terminal bonus for full flip + stable upright landing"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.05, 0.004, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.002, "Action smoothness/cost"),
+        },
+        build_world=_build_level3,
+        compute_reward_and_success=_rew_level3,
+    ),
+    "level4_hole": LevelSpec(
+        name="level4_hole",
+        objective_text="Launch and fly cleanly through the shrinking wall aperture, then land stably on the far side.",
+        weight_bounds={**_STD_BOUNDS, "w_gate": WeightBound(0.0, 25.0, 8.0, "Passing through hole bonus")},
+        build_world=_build_level4,
+        compute_reward_and_success=_rew_level4,
+    ),
+    "level5_slit": LevelSpec(
+        name="level5_slit",
+        objective_text="Roll onto the car's side to fit through the narrow vertical slit, then recover upright and land stably.",
+        weight_bounds={**_STD_BOUNDS, "w_roll": WeightBound(0.0, 6.0, 1.5, "Side-roll alignment bonus before slit"), "w_gate": WeightBound(0.0, 25.0, 8.0, "Passing through slit bonus")},
+        build_world=_build_level5,
+        compute_reward_and_success=_rew_level5,
+    ),
+    "level6_ceiling": LevelSpec(
+        name="level6_ceiling",
+        objective_text="Climb to the overhead ceiling, stick upside-down using underbody suction, then detach and land upright on the floor at the goal.",
+        weight_bounds={**_STD_BOUNDS, "w_ceiling": WeightBound(0.0, 8.0, 2.0, "Reward for holding upside-down on ceiling with suction"), "w_height": WeightBound(0.0, 5.0, 1.0, "Capped height reward before reaching ceiling")},
+        build_world=_build_level6,
+        compute_reward_and_success=_rew_level6,
+    ),
+    "level7_parking": LevelSpec(
+        name="level7_parking",
+        objective_text="Land cleanly and come to a stable stop inside the single free parking spot between parked vehicles.",
+        weight_bounds={**_STD_BOUNDS, "w_slot": WeightBound(0.0, 8.0, 2.0, "In-slot alignment bonus")},
+        build_world=_build_level7,
+        compute_reward_and_success=_rew_level7,
+    ),
+    "level8_overtake": LevelSpec(
+        name="level8_overtake",
+        objective_text="Overtake the slow truck with trailer while avoiding the oncoming bus, then reach the goal zone cleanly.",
+        weight_bounds={**_STD_BOUNDS, "w_crash": WeightBound(2.0, 40.0, 12.0, "Collision penalty with truck or bus")},
+        build_world=_build_level8,
+        compute_reward_and_success=_rew_level8,
+    ),
+}

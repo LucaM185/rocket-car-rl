@@ -1,0 +1,51 @@
+"""CLI entry point to train PPO on any rocket car level."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from rocket_car.levels import LEVEL_SPECS
+from rocket_car.ppo import PPOConfig, train_ppo
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Train Rocket Car PPO policy.")
+    p.add_argument("--level", choices=list(LEVEL_SPECS), default="level1_drive")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--num-cars", type=int, default=512)
+    p.add_argument("--rollout-steps", type=int, default=64)
+    p.add_argument("--total-steps", type=int, default=1_500_000)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
+    p.add_argument("--numba-threads", type=int, default=4)
+    p.add_argument("--torch-threads", type=int, default=2)
+    p.add_argument("--difficulty", type=float, default=0.0)
+    p.add_argument("--no-curriculum", action="store_true")
+    p.add_argument("--no-replays", action="store_true")
+    p.add_argument("--run-dir", type=str, default=None)
+    p.add_argument("--eval-interval", type=int, default=8)
+    p.add_argument("--replay-interval", type=int, default=16)
+    args = p.parse_args()
+
+    run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / f"{args.level}_seed{args.seed}"
+    cfg = PPOConfig(
+        level=args.level,
+        seed=args.seed,
+        num_cars=args.num_cars,
+        rollout_steps=args.rollout_steps,
+        total_steps=args.total_steps,
+        lr=args.lr,
+        device=args.device,
+        numba_threads=args.numba_threads,
+        torch_threads=args.torch_threads,
+        difficulty=args.difficulty,
+        curriculum=not args.no_curriculum,
+        eval_interval=args.eval_interval,
+        replay_interval=args.replay_interval,
+    )
+    summary = train_ppo(cfg, run_dir=run_dir, verbose=True, record_replays=not args.no_replays)
+    print(f"\nFinished: best_eval_sr={summary['best_eval_sr']*100:.1f}% | report={run_dir.resolve() / 'report.html'}")
+
+
+if __name__ == "__main__":
+    main()

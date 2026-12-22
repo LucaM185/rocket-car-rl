@@ -19,7 +19,7 @@ NUM_OBS_RAYS: int = 16
 class ThreadConfig:
     """Explicit thread counts for Numba and PyTorch to avoid core oversubscription."""
 
-    numba_threads: int = 8
+    numba_threads: int = 4
     torch_threads: int = 2
     torch_interop_threads: int = 1
 
