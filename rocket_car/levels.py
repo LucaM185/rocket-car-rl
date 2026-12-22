@@ -177,6 +177,7 @@ class LevelEnv:
                     self.reward_weights[k] = float(v)
 
         self.world, self.config = self.spec.build_world(self.difficulty)
+        self.vision_holes = np.array(_extract_vision_holes(self.world), dtype=np.float32) if level_name == "level11_vision_holes" else None
         self.sim = RocketCarSim(
             num_cars=self.num_cars,
             world=self.world,
@@ -199,6 +200,8 @@ class LevelEnv:
             return
         self.difficulty = new_d
         self.world, self.config = self.spec.build_world(self.difficulty)
+        if self.level_name == "level11_vision_holes":
+            self.vision_holes = np.array(_extract_vision_holes(self.world), dtype=np.float32)
         self.sim = RocketCarSim(
             num_cars=self.num_cars,
             world=self.world,
@@ -242,6 +245,9 @@ class LevelEnv:
         if self.level_name == "level11_vision_holes":
             self.sim.car_goals[:, :] = self.goal_np[None, :]
             self.sim.sync_pole_obs()
+            if self.vision_holes is not None:
+                h0 = self.vision_holes[0]
+                self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - h0[None, :], axis=1).astype(np.float32)
         return obs
 
     def randomize_layout(self, seed: int | None = None) -> np.ndarray | None:
@@ -249,7 +255,8 @@ class LevelEnv:
         if self.level_name != "level11_vision_holes":
             return None
         rng = np.random.default_rng(seed) if seed is not None else self._pole_rng
-        randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
+        holes = randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
+        self.vision_holes = np.array(holes, dtype=np.float32)
         return self.reset()
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
@@ -1312,6 +1319,22 @@ def randomize_vision_holes(
     return holes
 
 
+def _extract_vision_holes(world: WorldGeometry) -> list[tuple[float, float, float]]:
+    """Recover the 6 (hole_x, hole_y, wall_z) centers from boxes 4..27 for privileged reward shaping ONLY."""
+    holes: list[tuple[float, float, float]] = []
+    for k, wz in enumerate(VISION_HOLE_WALL_ZS):
+        b_idx = 4 + k * 4
+        if b_idx + 3 < len(world._boxes):
+            bc_bot, bh_bot, _, _ = world._boxes[b_idx + 2]
+            bc_top, bh_top, _, _ = world._boxes[b_idx + 3]
+            hx = float(bc_bot[0])
+            hy = 0.5 * ((float(bc_bot[1]) + float(bh_bot[1])) + (float(bc_top[1]) - float(bh_top[1])))
+            holes.append((hx, hy, wz))
+        else:
+            holes.append((0.0, 2.8, wz))
+    return holes
+
+
 def _build_level11(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
     """Enclosed 156m corridor with 6 procedural random-hole walls (vision-only navigation)."""
     w = WorldGeometry()
@@ -1353,16 +1376,27 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     up_y = _body_up_y(quat)
     speed = np.linalg.norm(vel, axis=1).astype(np.float32)
 
-    # Strict forward progress along +Z (goal is on centerline; car MUST use vision to find holes)
-    delta_z = np.clip(pos[:, 2] - pre_pos[:, 2], -5.0, 5.0).astype(np.float32)
-    env.state.prev_dist = np.maximum(0.0, 142.0 - pos[:, 2]).astype(np.float32)
-
     # Count how many of the 6 walls each car has cleared
     wall_zs = np.array(VISION_HOLE_WALL_ZS, dtype=np.float32)
     cleared = np.sum(pos[:, 2:3] > (wall_zs[None, :] + 1.2), axis=1).astype(np.int32)
     newly_cleared = np.maximum(0, cleared - env.state.wp_idx).astype(np.float32)
     env.state.wp_idx = np.maximum(env.state.wp_idx, cleared)
     env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+
+    # Privileged-reward / Pure-vision-obs shaping:
+    # Policy NEVER receives (hole_x, hole_y) in obs (goal stays fixed at (0, 2.5, 142)),
+    # but reward shapes potential-based 3D distance to the next random hole so the Dual-CNN
+    # learns to decode hole (x, y) purely from Fovea 16x16 + Peripheral 48x12 Lidar!
+    if env.vision_holes is not None:
+        targets = np.vstack([env.vision_holes, np.array([[0.0, 2.5, 142.0]], dtype=np.float32)])
+        t_idx = np.clip(env.state.wp_idx, 0, len(VISION_HOLE_WALL_ZS))
+        active_t = targets[t_idx]
+        hole_dist = np.linalg.norm(pos - active_t, axis=1).astype(np.float32)
+        delta_prog = np.where(newly_cleared > 0.5, 0.0, np.clip(env.state.prev_dist - hole_dist, -5.0, 5.0)).astype(np.float32)
+        env.state.prev_dist = hole_dist
+    else:
+        delta_prog = np.clip(pos[:, 2] - pre_pos[:, 2], -5.0, 5.0).astype(np.float32)
+        env.state.prev_dist = np.maximum(0.0, 142.0 - pos[:, 2]).astype(np.float32)
 
     inverted = up_y < -0.25
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
@@ -1378,22 +1412,22 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     any_hull = env.sim.hull_collision[:, 6]
     pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
     speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
-    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.0)).astype(np.float32)
+    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
     env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
 
     # Fixed objective: pass all 6 random walls and reach the end zone (z >= 138m)
     finished = (pos[:, 2] >= 138.0) & (~fell_mask) & (~belly_fail)
 
-    r_prog = wt["w_progress"] * delta_z
+    r_prog = wt["w_progress"] * delta_prog
     r_gate = wt["w_gate"] * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
-    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
-    r_scrape = -wt["w_scrape"] * any_hull - 6.0 * roof_hit - 16.0 * belly_fail.astype(np.float32)
-    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.6
-    r_stall = -0.08 * ((speed < 1.8) & (~finished)).astype(np.float32)
-    r_succ = wt["w_success"] * finished.astype(np.float32) + 60.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.5 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 2.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
+    r_stall = -0.06 * ((speed < 1.8) & (~finished)).astype(np.float32)
+    r_succ = wt["w_success"] * finished.astype(np.float32) + 50.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
-    r_time = np.full_like(delta_z, -wt["w_time"])
+    r_time = np.full_like(delta_prog, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
     rew = r_prog + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stall + r_succ + r_fall + r_time + r_ctrl
@@ -1531,11 +1565,11 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         name="level11_vision_holes",
         objective_text="Use Fovea + 360° Lidar vision to locate and fly cleanly through 6 procedurally randomized wall holes in an enclosed corridor without hitting walls.",
         weight_bounds={
-            "w_progress": WeightBound(0.5, 5.0, 2.2, "Forward +Z progress weight"),
-            "w_gate": WeightBound(5.0, 60.0, 25.0, "Bonus per random wall hole cleared"),
-            "w_wall_hit": WeightBound(0.0, 10.0, 3.0, "Per-step penalty for hitting any wall (F/B/L/R)"),
-            "w_crash": WeightBound(0.0, 20.0, 10.0, "High-speed wall impact crash penalty"),
-            "w_scrape": WeightBound(0.0, 2.0, 0.5, "Hull scraping penalty"),
+            "w_progress": WeightBound(0.5, 5.0, 2.5, "Privileged potential-based progress toward next random hole (obs stays vision-only)"),
+            "w_gate": WeightBound(5.0, 60.0, 30.0, "Bonus per random wall hole cleared"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 0.60, "Per-step penalty for hitting any wall (F/B/L/R)"),
+            "w_crash": WeightBound(0.0, 20.0, 2.5, "High-speed wall impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.15, "Hull scraping penalty"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
             "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal bonus for clearing all 6 random walls"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
