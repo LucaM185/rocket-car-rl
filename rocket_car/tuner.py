@@ -23,6 +23,7 @@ import numpy as np
 from .levels import LEVEL_SPECS, WeightBound
 from .ppo import PPOConfig, train_ppo
 from .report import write_morning_report
+from .tuner_viz import encode_png_base64, render_outcome_map_png
 
 
 def validate_and_clamp_weights(raw: dict[str, Any], bounds: dict[str, WeightBound]) -> dict[str, float]:
@@ -122,6 +123,7 @@ class LLMBackend(ABC):
         self,
         prompts: list[str],
         concurrency: int = 16,
+        image_b64: str | None = None,
     ) -> list[str]: ...
 
     def unload(self) -> None:
@@ -141,33 +143,40 @@ class OllamaBackend(LLMBackend):
     def name(self) -> str:
         return f"ollama:{self.model}"
 
-    def _one(self, prompt: str) -> str:
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "prompt": prompt,
-                "stream": False,
-                "format": "json",
-                "think": False,
-                "options": {"temperature": 0.9, "num_predict": 320, "num_ctx": 1536},
-                "keep_alive": "2m",
-            }
-        ).encode("utf-8")
+    def _one(self, prompt: str, image_b64: str | None = None) -> str:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "prompt": prompt,
+            "stream": False,
+            "format": "json",
+            "think": False,
+            "options": {"temperature": 0.9, "num_predict": 380, "num_ctx": 2048},
+            "keep_alive": "2m",
+        }
+        if image_b64:
+            body["images"] = [image_b64]
+        payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             f"{self.host}/api/generate",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data.get("response", ""))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("response", ""))
+        except Exception:
+            if image_b64:
+                # Fallback to text-only if a swapped backend/model doesn't support images
+                return self._one(prompt, image_b64=None)
+            raise
 
-    def propose_batch(self, prompts: list[str], concurrency: int = 16) -> list[str]:
+    def propose_batch(self, prompts: list[str], concurrency: int = 16, image_b64: str | None = None) -> list[str]:
         results = [""] * len(prompts)
         workers = max(1, min(concurrency, len(prompts)))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            fut_map = {ex.submit(self._one, p): i for i, p in enumerate(prompts)}
+            fut_map = {ex.submit(self._one, p, image_b64): i for i, p in enumerate(prompts)}
             for fut in as_completed(fut_map):
                 idx = fut_map[fut]
                 try:
@@ -202,20 +211,31 @@ def build_prompt(
     best_attempts: list[dict[str, Any]],
     last_clusters: list[dict[str, Any]],
     variant_idx: int,
+    has_image: bool = False,
 ) -> str:
     bound_desc = ", ".join(f'"{k}": [{b.low}, {b.high}]' for k, b in bounds.items())
     hist_lines = []
     for a in best_attempts[:4]:
-        hist_lines.append(f"  SR={a['eval_sr']*100:.1f}% weights={json.dumps(a['weights'])}")
+        hist_lines.append(
+            f"  SR={a['eval_sr']*100:.1f}% ret={a.get('mean_return', 0.0):.1f} weights={json.dumps(a['weights'])}"
+        )
     hist_txt = "\n".join(hist_lines) if hist_lines else "  (none yet)"
     clus_txt = "; ".join(f"{c['count']}x({c['summary']})" for c in last_clusters[:4]) or "none yet"
+    vis_note = (
+        "An outcome map image is attached (Top-Down + Side Elevation): "
+        "green=success, amber=stuck/stopped, red=fell/inverted, white=waypoints. "
+        "Study visually WHERE cars get stuck, fall, or stop!\n"
+        if has_image
+        else ""
+    )
     return (
         f"Tune numeric PPO reward weights ONLY (no code). Objective: {objective_text}\n"
+        f"{vis_note}"
         f"Allowed bounds JSON: {{{bound_desc}}}\n"
         f"Best past attempts:\n{hist_txt}\n"
         f"Recent outcome clusters: {clus_txt}\n"
         f"Propose distinct candidate #{variant_idx} to improve true evaluation success rate. "
-        f"Reply with ONLY a single JSON object containing exact weight keys and float values."
+        f'Reply with ONLY a single JSON object containing exact weight keys (float values) and optionally "reason" (<=18 words describing what you saw & changed).'
     )
 
 
@@ -282,15 +302,38 @@ def _run_successive_halving(
                     record_replays=(stage_idx == len(stages) - 1),
                 )
                 sr = float(summary["best_eval_sr"])
+                mean_ret = float(summary.get("history", [{}])[-1].get("mean_return", 0.0)) if summary.get("history") else 0.0
                 feats = summary.get("eval_features", [])
                 if not np.isfinite(sr):
                     sr = 0.0
             except Exception as exc:
                 sr = 0.0
+                mean_ret = 0.0
                 feats = []
                 (run_dir / "error.txt").parent.mkdir(parents=True, exist_ok=True)
                 (run_dir / "error.txt").write_text(str(exc), encoding="utf-8")
 
+            # Save diagnostic outcome map PNG for every stage-2/3 candidate (and best stage-1)!
+            img_rel = ""
+            if feats and (stage_idx >= 1 or orig_i == 0):
+                world_tmp, cfg_tmp = LEVEL_SPECS[cfg.level].build_world(0.0)
+                wps_tmp = None
+                if cfg.level == "level10_gauntlet":
+                    from .levels import _get_gauntlet_course
+                    wps_tmp = [wp.pos for wp in _get_gauntlet_course().waypoints]
+                map_path = run_dir / "outcome_map.png"
+                render_outcome_map_png(
+                    map_path,
+                    world_tmp,
+                    feats,
+                    title=f"{source.upper()} R{rnd} {tag} C{orig_i:02d} SR={sr*100:.1f}% RET={mean_ret:.1f}",
+                    waypoints=wps_tmp,
+                    goal=cfg_tmp.goal_pos,
+                )
+                img_rel = f"{run_dir.name}/outcome_map.png"
+
+            replays = summary.get("replay_files", []) if "summary" in locals() and isinstance(summary, dict) else []
+            replay_rel = f"{run_dir.name}/{replays[-1]}" if replays else ""
             budget_tracker["steps"] += steps
             entry = {
                 "source": source,
@@ -298,14 +341,21 @@ def _run_successive_halving(
                 "stage": tag,
                 "candidate": orig_i,
                 "eval_sr": sr,
+                "mean_return": round(mean_ret, 2),
                 "weights": w,
                 "budget_steps": budget_tracker["steps"],
+                "run_name": run_dir.name,
                 "report_rel": f"{run_dir.name}/report.html",
+                "sim_rel": f"{run_dir.name}/simulation.html",
+                "image_rel": img_rel,
+                "replay_rel": replay_rel,
+                "ckpt_rel": f"{run_dir.name}/best.pt",
                 "clusters": cluster_outcomes(feats),
+                "features": feats[:128],
             }
             stage_results.append((entry, orig_i, w))
             all_entries.append(entry)
-            if sr > best_entry["eval_sr"]:
+            if sr > best_entry["eval_sr"] or (abs(sr - best_entry["eval_sr"]) < 1e-6 and mean_ret > best_entry.get("mean_return", -1e9)):
                 best_entry = entry
 
         stage_results.sort(key=lambda t: t[0]["eval_sr"], reverse=True)
@@ -331,11 +381,14 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
     gemma_budget = {"steps": 0}
     rand_budget = {"steps": 0}
     gemma_best_attempts: list[dict[str, Any]] = []
+    all_history: list[dict[str, Any]] = []
+    round_logs: list[dict[str, Any]] = []
     last_clusters: list[dict[str, Any]] = []
+    last_image_path: Path | None = None
     gemma_curve: list[dict[str, Any]] = []
     rand_curve: list[dict[str, Any]] = []
-    gemma_best = {"eval_sr": -1.0, "weights": spec.default_weights()}
-    rand_best = {"eval_sr": -1.0, "weights": spec.default_weights()}
+    gemma_best = {"eval_sr": -1.0, "mean_return": -1e9, "weights": spec.default_weights()}
+    rand_best = {"eval_sr": -1.0, "mean_return": -1e9, "weights": spec.default_weights()}
     invalid_json_count = 0
     total_candidates = 0
 
@@ -344,50 +397,98 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
             print(f"[Tune] Time budget reached before round {rnd}.")
             break
 
-        # 1. Propose 16 candidates concurrently from local LLM, then UNLOAD model
+        img_b64 = encode_png_base64(last_image_path) if last_image_path and last_image_path.exists() else None
+        # 1. Propose candidates concurrently from local multimodal LLM (sees outcome_map.png!), then UNLOAD
         prompts = [
-            build_prompt(spec.objective_text, bounds, gemma_best_attempts, last_clusters, i)
+            build_prompt(spec.objective_text, bounds, gemma_best_attempts, last_clusters, i, has_image=bool(img_b64))
             for i in range(cfg.candidates_per_round)
         ]
-        print(f"[Tune] Round {rnd}/{cfg.rounds}: requesting {len(prompts)} proposals from {backend.name} (concurrency={cfg.concurrency})...")
+        print(
+            f"[Tune] Round {rnd}/{cfg.rounds}: requesting {len(prompts)} proposals from {backend.name} "
+            f"(vision={'ON' if img_b64 else 'off'}, concurrency={cfg.concurrency})..."
+        )
         t_llm = time.perf_counter()
-        raw_responses = backend.propose_batch(prompts, concurrency=cfg.concurrency)
+        raw_responses = backend.propose_batch(prompts, concurrency=cfg.concurrency, image_b64=img_b64)
         llm_s = time.perf_counter() - t_llm
         backend.unload()
         print(f"[Tune] LLM batch done in {llm_s:.1f}s (model unloaded).")
 
         gemma_cands: list[dict[str, float]] = []
+        gemma_reasons: list[str] = []
         round_invalid = 0
         for raw_txt in raw_responses:
             try:
                 obj = extract_json_object(raw_txt)
+                reason = str(obj.get("reason", ""))[:180]
                 gemma_cands.append(validate_and_clamp_weights(obj, bounds))
+                gemma_reasons.append(reason)
             except Exception:
                 round_invalid += 1
                 gemma_cands.append(sample_random_weights(bounds, rng))
+                gemma_reasons.append("(random fallback — invalid JSON)")
         invalid_json_count += round_invalid
         total_candidates += len(gemma_cands)
         print(f"[Tune] Validated {len(gemma_cands) - round_invalid}/{len(gemma_cands)} LLM JSON proposals ({round_invalid} fallback).")
 
+        prev_best_w = dict(gemma_best["weights"])
         # 2. Successive halving for Gemma candidates
         g_entries, g_rnd_best = _run_successive_halving(cfg, gemma_cands, out_dir, "gemma", rnd, gemma_budget)
+        for e in g_entries:
+            ci = e["candidate"]
+            e["reason"] = gemma_reasons[ci] if ci < len(gemma_reasons) else ""
+            e["weight_diff"] = {k: round(e["weights"][k] - prev_best_w.get(k, 0.0), 4) for k in e["weights"]}
+            e.pop("features", None)
         gemma_best_attempts.extend(g_entries)
-        gemma_best_attempts.sort(key=lambda e: e["eval_sr"], reverse=True)
+        all_history.extend(g_entries)
+        gemma_best_attempts.sort(key=lambda e: (e["eval_sr"], e.get("mean_return", 0.0)), reverse=True)
         last_clusters = g_rnd_best.get("clusters", [])
-        if g_rnd_best["eval_sr"] > gemma_best["eval_sr"]:
-            gemma_best = g_rnd_best
-        gemma_curve.append({"round": rnd, "budget_steps": gemma_budget["steps"], "best_sr": round(gemma_best["eval_sr"], 4)})
+        if g_rnd_best.get("image_rel"):
+            last_image_path = out_dir / g_rnd_best["image_rel"]
+        if g_rnd_best["eval_sr"] > gemma_best["eval_sr"] or (
+            abs(g_rnd_best["eval_sr"] - gemma_best["eval_sr"]) < 1e-6
+            and g_rnd_best.get("mean_return", -1e9) > gemma_best.get("mean_return", -1e9)
+        ):
+            gemma_best = {k: v for k, v in g_rnd_best.items() if k != "features"}
+        gemma_curve.append({"round": rnd, "budget_steps": gemma_budget["steps"], "best_sr": round(gemma_best["eval_sr"], 4), "best_ret": round(gemma_best.get("mean_return", 0.0), 2)})
 
         # 3. Matched-budget Random Search baseline
         rand_cands = [sample_random_weights(bounds, rng) for _ in range(cfg.candidates_per_round)]
-        _, r_rnd_best = _run_successive_halving(cfg, rand_cands, out_dir, "random", rnd, rand_budget)
-        if r_rnd_best["eval_sr"] > rand_best["eval_sr"]:
-            rand_best = r_rnd_best
-        rand_curve.append({"round": rnd, "budget_steps": rand_budget["steps"], "best_sr": round(rand_best["eval_sr"], 4)})
+        r_entries, r_rnd_best = _run_successive_halving(cfg, rand_cands, out_dir, "random", rnd, rand_budget)
+        for e in r_entries:
+            e["reason"] = "random baseline"
+            e["weight_diff"] = {k: round(e["weights"][k] - spec.default_weights().get(k, 0.0), 4) for k in e["weights"]}
+            e.pop("features", None)
+        all_history.extend(r_entries)
+        if r_rnd_best["eval_sr"] > rand_best["eval_sr"] or (
+            abs(r_rnd_best["eval_sr"] - rand_best["eval_sr"]) < 1e-6
+            and r_rnd_best.get("mean_return", -1e9) > rand_best.get("mean_return", -1e9)
+        ):
+            rand_best = {k: v for k, v in r_rnd_best.items() if k != "features"}
+        rand_curve.append({"round": rnd, "budget_steps": rand_budget["steps"], "best_sr": round(rand_best["eval_sr"], 4), "best_ret": round(rand_best.get("mean_return", 0.0), 2)})
+
+        round_logs.append(
+            {
+                "round": rnd,
+                "used_vision": bool(img_b64),
+                "llm_s": round(llm_s, 1),
+                "invalid_json": round_invalid,
+                "gemma_best_sr": round(g_rnd_best["eval_sr"], 4),
+                "gemma_best_ret": round(g_rnd_best.get("mean_return", 0.0), 2),
+                "gemma_best_reason": g_rnd_best.get("reason", ""),
+                "gemma_best_image": g_rnd_best.get("image_rel", ""),
+                "gemma_best_replay": g_rnd_best.get("replay_rel", ""),
+                "gemma_best_weights": g_rnd_best["weights"],
+                "gemma_weight_diff": g_rnd_best.get("weight_diff", {}),
+                "random_best_sr": round(r_rnd_best["eval_sr"], 4),
+                "random_best_ret": round(r_rnd_best.get("mean_return", 0.0), 2),
+                "random_best_image": r_rnd_best.get("image_rel", ""),
+                "clusters": last_clusters,
+            }
+        )
 
         print(
-            f"[Tune] Round {rnd} complete | Gemma best={gemma_best['eval_sr']*100:.1f}% "
-            f"| Random best={rand_best['eval_sr']*100:.1f}%"
+            f"[Tune] Round {rnd} complete | Gemma best={gemma_best['eval_sr']*100:.1f}% (ret {gemma_best.get('mean_return',0):.1f}) "
+            f"| Random best={rand_best['eval_sr']*100:.1f}% (ret {rand_best.get('mean_return',0):.1f})"
         )
 
         # Save resumable checkpoint state
@@ -398,6 +499,8 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
             "rand_best": rand_best,
             "gemma_curve": gemma_curve,
             "rand_curve": rand_curve,
+            "round_logs": round_logs,
+            "all_entries": all_history,
             "invalid_json_count": invalid_json_count,
         }
         state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -426,14 +529,20 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
         "gemma_curve": gemma_curve,
         "random_curve": rand_curve,
         "last_clusters": last_clusters,
+        "round_logs": round_logs,
+        "all_entries": all_history,
         "top_attempts": [
             {
                 "source": e["source"],
                 "round": e["round"],
                 "eval_sr": e["eval_sr"],
+                "mean_return": e.get("mean_return", 0.0),
+                "reason": e.get("reason", ""),
+                "image_rel": e.get("image_rel", ""),
+                "replay_rel": e.get("replay_rel", ""),
                 "report_rel": e["report_rel"],
             }
-            for e in sorted(gemma_best_attempts, key=lambda x: -x["eval_sr"])[:6]
+            for e in sorted(all_history, key=lambda x: (x["eval_sr"], x.get("mean_return", 0.0)), reverse=True)[:10]
         ],
     }
     write_morning_report(out_dir / "morning_report.html", report_data)

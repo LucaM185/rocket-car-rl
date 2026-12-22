@@ -126,6 +126,7 @@ class TrainStudioApp {
             <button id="btn-stop" class="danger" disabled>Stop</button>
             <button id="btn-save" disabled>Save Checkpoint</button>
             <button id="btn-reconnect">Reconnect</button>
+            <a class="btn-link" style="background:rgba(73,182,255,0.16);border-color:rgba(73,182,255,0.45);color:#9ad8ff;" href="./runs.html" target="_blank" rel="noopener">Runs &amp; Gemma ↗</a>
             <a class="btn-link" href="./?live=1" target="_blank" rel="noopener">Open 3D Playground ↗</a>
           </div>
         </header>

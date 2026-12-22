@@ -18,6 +18,7 @@ def main() -> None:
     p.add_argument("--mid-steps", type=int, default=131_072)
     p.add_argument("--final-steps", type=int, default=262_144)
     p.add_argument("--num-cars", type=int, default=512)
+    p.add_argument("--device", choices=["auto", "cpu", "mps"], default="mps")
     p.add_argument("--time-budget", type=float, default=3600.0)
     p.add_argument("--model", type=str, default="gemma4:e2b")
     p.add_argument("--seed", type=int, default=42)
@@ -34,6 +35,7 @@ def main() -> None:
         mid_steps=args.mid_steps,
         final_steps=args.final_steps,
         num_cars=args.num_cars,
+        device=args.device,
         time_budget_s=args.time_budget,
         model=args.model,
         seed=args.seed,

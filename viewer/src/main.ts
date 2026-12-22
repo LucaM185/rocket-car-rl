@@ -278,6 +278,7 @@ class RocketCarViewer {
             <button id="rand-pole-btn">Random Pole</button>
             <button id="reset-car-btn" title="Reset car(s) to start (R)">Reset Car</button>
             <button id="train-ui-btn" title="Open dedicated Training Studio in a new tab">Train UI ↗</button>
+            <button id="runs-ui-btn" title="Open Runs & Gemma Explorer in a new tab">Runs ↗</button>
             <button id="png-btn">PNG</button>
             <button id="webm-btn">1080p60 WebM</button>
           </div>
@@ -415,6 +416,9 @@ class RocketCarViewer {
     });
     this.elTrainUiBtn.addEventListener("click", () => {
       window.open("./train.html", "_blank", "noopener");
+    });
+    this.hudRoot.querySelector("#runs-ui-btn")?.addEventListener("click", () => {
+      window.open("./runs.html", "_blank", "noopener");
     });
     let downX = 0;
     let downY = 0;
