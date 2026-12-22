@@ -98,6 +98,7 @@ class TrainStudioApp {
   private currentLevel = "level10_gauntlet";
   private weightValues: Record<string, number> = {};
   private trainState: FullTrainStatus["state"] = "idle";
+  private wsTrainActive = false;
   private previewMode: "watch" | "fast" | "max" = "fast";
 
   private root: HTMLElement;
@@ -109,6 +110,33 @@ class TrainStudioApp {
     this.renderShell();
     this.bindEvents();
     this.connect();
+    // Poll /api/live_train every 1.5s so CLI `train.py` runs also stream live in real time!
+    window.setInterval(() => void this.pollCliTrain(), 1500);
+    void this.pollCliTrain();
+  }
+
+  private async pollCliTrain(): Promise<void> {
+    if (document.hidden || this.wsTrainActive) return;
+    try {
+      const resp = await fetch("/api/live_train");
+      const data = (await resp.json()) as FullTrainStatus & {
+        updated_at?: number;
+        world?: WorldData;
+        waypoints?: WaypointInfo[];
+        swarm?: SwarmPacket;
+      };
+      if (!data || data.state === "idle") return;
+      // Only show as live training if updated within last 120s (or recently finished)
+      const age = data.updated_at ? Date.now() / 1000 - data.updated_at : 0;
+      if (data.state === "training" && age > 120) return;
+      if (data.world) this.world = data.world;
+      if (data.waypoints) this.waypoints = data.waypoints;
+      if (data.swarm) this.latestSwarm = data.swarm;
+      this.updateStatus(data);
+      this.drawSwarm();
+    } catch {
+      // Ignore transient poll errors
+    }
   }
 
   private renderShell(): void {
@@ -395,6 +423,7 @@ class TrainStudioApp {
           this.setCatalog(msg.catalog as ServerCatalog);
         } else if (msg.type === "train_status") {
           const ts = msg as unknown as FullTrainStatus;
+          this.wsTrainActive = ts.state === "training" || ts.state === "paused";
           if (ts.catalog) this.setCatalog(ts.catalog, ts.level);
           this.updateStatus(ts);
         } else if (msg.type === "train_swarm") {

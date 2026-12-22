@@ -90,6 +90,20 @@ function runsExplorerPlugin(): Plugin {
         res.end(JSON.stringify({ training, tuning }));
       });
 
+      // 1b. Live real-time status of ANY active CLI or UI training run (runs/.active_train.json)
+      server.middlewares.use("/api/live_train", (_req, res) => {
+        const ptr = join(runsRoot, ".active_train.json");
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        if (existsSync(ptr)) {
+          const data = safeReadJson(ptr);
+          if (data) {
+            res.end(JSON.stringify(data));
+            return;
+          }
+        }
+        res.end(JSON.stringify({ state: "idle" }));
+      });
+
       // 2. Read-only static file serving of /runs/* (reports, outcome maps, simulation.html, replays)
       server.middlewares.use("/runs", (req, res, next) => {
         const cleanUrl = (req.url || "/").split("?")[0];

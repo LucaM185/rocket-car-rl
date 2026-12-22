@@ -531,6 +531,72 @@ def train_ppo(
         if "cpu" in dev_choice:
             print(f"[DeviceBench] {dev_choice}")
 
+    # Pre-serialize static world + waypoints once for live real-time Train Studio viewing (CLI & UI!)
+    from .replay import serialize_world as _serialize_world
+    _live_world = _serialize_world(env.sim)
+    _live_wps: list[dict[str, Any]] = []
+    if cfg.level == "level10_gauntlet":
+        from .levels import _get_gauntlet_course
+        for _wi, _wp in enumerate(_get_gauntlet_course().waypoints):
+            _live_wps.append({"idx": _wi, "pos": list(_wp.pos), "kind": _wp.kind, "radius": _wp.radius, "module": _wp.module})
+    _active_ptr = Path("runs") / ".active_train.json"
+
+    def _write_live_snapshot(state_str: str, upd_i: int, hist_list: list[dict[str, Any]], terms_d: dict[str, float], funnel: list[dict[str, Any]]) -> None:
+        try:
+            sim_s = env.sim
+            sn = min(128, sim_s.num_cars)
+            pos_s = sim_s.pos[:sn]
+            up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
+            all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
+            payload = {
+                "state": state_str,
+                "source": "cli",
+                "level": cfg.level,
+                "run_dir": str(run_dir),
+                "updated_at": time.time(),
+                "update": upd_i,
+                "num_updates": num_updates,
+                "steps": tot_steps,
+                "target_steps": num_updates * T * N,
+                "sps": round(tot_steps / max(time.perf_counter() - t_start, 1e-6), 1),
+                "mean_return": round(float(np.mean(env.ep_returns[-200:])) if env.ep_returns else 0.0, 2),
+                "eval_sr": hist_list[-1]["eval_sr"] if hist_list else None,
+                "train_sr": hist_list[-1]["train_sr"] if hist_list else 0.0,
+                "best_eval_sr": round(max(0.0, best_sr), 4),
+                "difficulty": round(env.difficulty, 3),
+                "t_sim_s": round(tot_sim_s, 1),
+                "t_inf_s": round(tot_inf_s, 1),
+                "t_upd_s": round(tot_upd_s, 1),
+                "reward_terms": {k: round(v, 4) for k, v in terms_d.items()},
+                "wp_funnel": funnel,
+                "history": hist_list[-180:],
+                "world": _live_world,
+                "waypoints": _live_wps,
+                "swarm": {
+                    "type": "train_swarm",
+                    "n": sn,
+                    "x": np.round(pos_s[:, 0], 2).tolist(),
+                    "y": np.round(pos_s[:, 1], 2).tolist(),
+                    "z": np.round(pos_s[:, 2], 2).tolist(),
+                    "up_y": np.round(up_s, 2).tolist(),
+                    "suc": np.round(sim_s.suction_strength[:sn], 2).tolist(),
+                    "hit": sim_s.hull_collision[:sn, 6].astype(np.uint8).tolist(),
+                    "wp": env.state.wp_idx[:sn].tolist(),
+                    "below_pct": round(100.0 * float(np.mean(sim_s.pos[:, 1] < -0.15)), 1),
+                    "mean_up_y": round(float(np.mean(all_up)), 3),
+                    "mean_spd": round(float(np.mean(np.linalg.norm(sim_s.vel, axis=1))), 2),
+                    "mean_z": round(float(np.mean(sim_s.pos[:, 2])), 1),
+                },
+            }
+            tmp_p = _active_ptr.with_suffix(".tmp")
+            tmp_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p.write_text(json.dumps(payload), encoding="utf-8")
+            tmp_p.replace(_active_ptr)
+        except Exception:
+            pass
+
+    _write_live_snapshot("training", 0, [], {}, [])
+
     stopped_early = False
     for upd in range(1, num_updates + 1):
         if stop_event is not None and stop_event.is_set():
@@ -758,21 +824,22 @@ def train_ppo(
                 env.reward_weights,
                 {"update": upd, "eval_sr": best_sr if best_sr >= 0 else 0.0, "difficulty": env.difficulty, "elapsed_s": elapsed},
             )
+        wp_funnel: list[dict[str, Any]] = []
+        if cfg.level == "level10_gauntlet":
+            from .levels import _get_gauntlet_course
+            wps = _get_gauntlet_course().waypoints
+            mx = env.state.max_wp_idx
+            for wi, wp in enumerate(wps):
+                wp_funnel.append(
+                    {
+                        "idx": wi,
+                        "module": wp.module,
+                        "kind": wp.kind,
+                        "pct": round(100.0 * float(np.mean(mx >= wi)), 1),
+                    }
+                )
+        _write_live_snapshot("training", upd, history, mean_terms, wp_funnel)
         if on_update is not None:
-            wp_funnel: list[dict[str, Any]] = []
-            if cfg.level == "level10_gauntlet":
-                from .levels import _get_gauntlet_course
-                wps = _get_gauntlet_course().waypoints
-                mx = env.state.max_wp_idx
-                for wi, wp in enumerate(wps):
-                    wp_funnel.append(
-                        {
-                            "idx": wi,
-                            "module": wp.module,
-                            "kind": wp.kind,
-                            "pct": round(100.0 * float(np.mean(mx >= wi)), 1),
-                        }
-                    )
             on_update(
                 {
                     **hist_entry,
@@ -788,6 +855,7 @@ def train_ppo(
             )
 
     elapsed = time.perf_counter() - t_start
+    _write_live_snapshot("done", len(history), history, history[-1]["reward_terms"] if history else {}, [])
     save_checkpoint(
         run_dir / "final.pt",
         model,
