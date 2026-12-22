@@ -165,3 +165,17 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - `final.pt`: **`FULL FINISH: 62/64 (96.9%)`**, `peak_wp mean = 12.89/13`, `peak_z mean = 160.2 m, max = 168.1 m`, `mean up_y = 0.892`, `below deck = 0.00%`.
     - **Waypoint funnel:** `WP 0–6 (flat_run, narrow_slalom, jump_gap, wall_hole)`: **`100.0%`** · `WP 7–13 (side_wall_bank, ceiling_tunnel, curved_ramp, elevated_finish)`: **`98.4%`**.
   - **Under-platform recovery test (`32` cars at `y = -1.8 m`):** **`26/32 (81.2%)`** climbed above `y > 0.3 m` within 5 s (doubled from `40.6%`!).
+
+### Exact 3D OBB SAT Physics, Wall-Hit Penalty, Viewer Optimization & Live CLI Streaming (`8742157`, `0b5b6b3`, `5e8f439`, `level10_gauntlet_master_v3`)
+- **Exact 15-axis 3D Car-OBB vs Box-OBB SAT (`rocket_car/kernels.py`):** replaced sparse-vertex-only box collisions (which allowed `0.60–0.80 m` thin walls to sit between the `z = ±2.15 m` hull points) with exact `_car_obb_vs_box_sat` (pure `float32`, zero `float64` in compiled IR, `30/30` pytest passed in `2.22 s`).
+  - Zero throughput overhead on 4 P-cores (`N=2048` standard arena: `127,744 car-steps/s` vs `126,983` before).
+  - Zero CoM-inside-box ticks across full 64-car gauntlet eval.
+- **Explicit wall-hit penalty (`rocket_car/levels.py`):** added `w_wall_hit = 0.50` on lateral/front/back hull sensors (`F/B/L/R`) during non-stunt sections alongside `w_crash = 2.5`.
+- **Viewer CPU/GPU optimization (`viewer/src/debugger.ts`, `viewer/src/main.ts`):** replaced 60 Hz 832-node `innerHTML` lidar grids with two `<canvas>` `putImageData` buffers (`16×16` & `48×12`), throttled telemetry DOM updates to 10 Hz, capped `pixelRatio <= 1.25`, dropped full-screen `SMAAPass`, halved bloom resolution, set `1024` shadow maps and `preserveDrawingBuffer: false`, and paused `requestAnimationFrame` when `document.hidden`.
+- **Real-time CLI training visibility (`5e8f439`):** `rocket_car/ppo.py` atomically writes `runs/.active_train.json` every PPO update; `viewer/vite.config.ts` serves `GET /api/live_train`; `viewer/src/trainApp.ts` polls every `1.5 s` (paused when hidden or WS-active) to render live swarm maps, KPIs, curves, reward terms, and waypoint funnel for any CLI `train.py` run.
+- **`runs/level10_gauntlet_master_v3` (resumed from `master_v2/best.pt`, MPS, `+3.93M` steps / `60` upd, `lr=1e-4`, `7m18s`, `9,422 sps`):**
+  - **64-car deterministic eval from `WP 0` (exact OBB SAT physics, before vs after):**
+    - `v2_before`: `FINISH = 62/64 (96.9%)` · `peak_wp = 12.94/13` · `wall_ticks = 3,992` · `crashes = 480` · `up_y = 0.826` · `below = 0.00%` · under-platform recovery (SAT): `4/32 (12.5%)`
+    - `v3_best (u10)`: `FINISH = 61/64 (95.3%)` · `peak_wp = 13.00/13` · `wall_ticks = 3,195` · `crashes = 467` · `up_y = 0.855` · `below = 0.00%` · recovery: `12/32 (37.5%)`
+    - **`v3_final (u60)`:** **`FINISH = 62/64 (96.9%)`** · `peak_wp = 12.94/13` · **`wall_ticks = 2,022 (-49.3%!)`** · **`crashes = 391 (-18.5%)`** · **`up_y = 0.883`** · `below = 0.00%` · **under-platform recovery: `23/32 (71.9%)` (+5.75× over `v2` on SAT!)**
+  - Live 50-car 3D Playground swapped onto `runs/level10_gauntlet_master_v3/final.pt`.
