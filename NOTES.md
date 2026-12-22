@@ -154,3 +154,14 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - `WP 9–13 (ceiling_tunnel, curved_ramp, elevated_finish)`: **`9.4%`** (6/64 reached final island — **6× baseline's 1.6%!**)
   - **Under-platform recovery test (`32` cars at `y = -1.8 m`):** `13/32 (40.6%)` climbed above `y > 0.3 m` within 5 s.
   - **Main remaining bottleneck:** `WP 6 -> WP 7` (`95.3% -> 14.1%`, transitioning from `wall_hole` floor up onto the vertical `side_wall_bank` suction wall). Return and SR were still climbing steeply at `upd 120`.
+
+### Full Mega-Gauntlet Solved (`2639b7c`, `level10_gauntlet_master_v2` — **97.7% eval SR!**)
+- **Key changes:** added impact-based crash penalty **`w_crash = 2.5`** (penalizes hard collisions with `speed_drop > 3.5 m/s` + `0.25 * speed_drop * any_hull` + `1.6 * hard_crash` on non-stunt sections), raised `w_scrape` (`0.03 -> 0.10`), `roof_hit` (`-1.2 -> -2.5`), `belly_fail` (`-12 -> -16`), and added `--resume` to `ppo.py`/`train.py`.
+- **Viewer fixes:** fixed camera pulling (`zoomToCursor`, `screenSpacePanning`, snappy damping `0.14`, yield `Follow`/`Cinematic` immediately on user drag, frame gauntlet midpoint once per level load). Added **Runs & Gemma Explorer** (`runs.html`, `7d2a947`) + multimodal Gemma 4 E2B `outcome_map.png` vision feedback (`8a3982d`; `tune_level9_vision` tied Random `1.6% vs 1.6%`, fixed missing `s1` PNG bug for Round 2+).
+- **`runs/level10_gauntlet_master_v2` (resumed from `master/best.pt`, MPS, `+6.55M` steps / `100` upd, `lr=1.5e-4`, `25m58s`, `4,297 sps`):**
+  - **Eval SR curve (128-car fixed eval):** `6.2% (start) -> 46.9% (u10) -> 65.6% (u40) -> 89.1% (u50) ->` **`97.7% (u70)`** `-> 96.1% (u100)`.
+  - **64-car deterministic eval from `WP 0` (peak before reset):**
+    - `best.pt`: **`FULL FINISH: 60/64 (93.8%)`**, `peak_wp mean = 12.89/13, max = 13/13`, `peak_z mean = 160.0 m, max = 167.8 m`, `mean up_y = 0.910`, `below deck = 0.00%`, `hard crashes = 410`.
+    - `final.pt`: **`FULL FINISH: 62/64 (96.9%)`**, `peak_wp mean = 12.89/13`, `peak_z mean = 160.2 m, max = 168.1 m`, `mean up_y = 0.892`, `below deck = 0.00%`.
+    - **Waypoint funnel:** `WP 0–6 (flat_run, narrow_slalom, jump_gap, wall_hole)`: **`100.0%`** · `WP 7–13 (side_wall_bank, ceiling_tunnel, curved_ramp, elevated_finish)`: **`98.4%`**.
+  - **Under-platform recovery test (`32` cars at `y = -1.8 m`):** **`26/32 (81.2%)`** climbed above `y > 0.3 m` within 5 s (doubled from `40.6%`!).
