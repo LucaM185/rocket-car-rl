@@ -1,0 +1,32 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Numba cache
+*.nbc
+*.nbi
+
+# Node / viewer
+node_modules/
+dist/
+viewer/dist/
+viewer/node_modules/
+
+# Assets & large artifacts
+assets/raw/
+replays/
+checkpoints/
+runs/
+*.pt
+*.pth
+*.bin
+*.mp4
+*.png
+
+# OS
+.DS_Store
