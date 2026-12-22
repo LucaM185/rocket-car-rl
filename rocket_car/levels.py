@@ -231,7 +231,7 @@ class LevelEnv:
         return obs
 
     def _randomize_poles(self, mask: np.ndarray) -> None:
-        """Relocate poles across main floor (45%) and 3 floating islands of different heights (55%)."""
+        """Relocate poles across 3 floating islands of different heights (75%) and main floor (25%)."""
         idxs = np.nonzero(mask)[0]
         if idxs.size == 0:
             return
@@ -243,7 +243,7 @@ class LevelEnv:
         )
         for idx in idxs:
             cx, cz = float(self.sim.pos[idx, 0]), float(self.sim.pos[idx, 2])
-            if self._pole_rng.random() < 0.55:
+            if self._pole_rng.random() < 0.75:
                 isl = islands[int(self._pole_rng.integers(0, len(islands)))]
                 gx = float(self._pole_rng.uniform(isl[0] - isl[2], isl[0] + isl[2]))
                 gz = float(self._pole_rng.uniform(isl[1] - isl[2], isl[1] + isl[2]))
@@ -896,6 +896,8 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     delta_vert = np.clip(env.state.prev_vert_err - vert_err, -2.0, 2.0)
     env.state.prev_vert_err = vert_err
 
+    # Also compute horizontal XZ distance so we can guide lift when pole is above!
+    horiz_dist = np.hypot(diff[:, 0], diff[:, 2]).astype(np.float32)
     speed = np.linalg.norm(vel, axis=1).astype(np.float32)
     up_y = _body_up_y(env.sim.quat)
     dir_unit = diff / (dist[:, None] + 1e-5)
@@ -907,33 +909,41 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
     belly_fail = env.state.inverted_steps >= 25  # ~0.83s upside-down => terminal fail!
 
-    at_pole = (dist <= 2.4) & (speed <= 1.8) & (up_y >= 0.82)
+    at_pole = (dist <= 2.6) & (speed <= 2.2) & (up_y >= 0.80)
     env.state.pole_hold_steps = np.where(at_pole, env.state.pole_hold_steps + 1, 0)
-    captured = env.state.pole_hold_steps == 15
+    captured = env.state.pole_hold_steps == 12
     env.state.poles_reached += captured.astype(np.int32)
     env.state.pole_timer += 1
 
     # Reward terms:
     far = (dist > 4.5).astype(np.float32)
     close = (dist <= 4.5).astype(np.float32)
+    same_level = (vert_err < 1.5).astype(np.float32)
+    need_jump = (goals[:, 1] > pos[:, 1] + 1.0).astype(np.float32)
+    # Give strong vertical shaping + balanced lift thrust signal when pole is above
+    lift_thr_min = np.minimum(env.sim.thruster_level[:, 4], env.sim.thruster_level[:, 5])
     r_prog = wt["w_progress"] * delta_dist
-    r_vert = 0.85 * delta_vert
-    r_speed = wt["w_speed"] * np.clip(v_toward, -20.0, 30.0) * far * 0.02
-    r_brake = -wt["w_brake"] * np.minimum(speed, 25.0) * close * 0.03
-    r_hold = wt["w_hold"] * at_pole.astype(np.float32) * 0.25
-    # BIG penalties for flipping belly-up or hitting the roof!
-    r_flip = -wt.get("w_flip", 1.2) * np.maximum(0.0, 0.35 - up_y) * 0.45
+    r_vert = 2.8 * delta_vert
+    # Only reward horizontal approach speed when at the right altitude (prevents parking under islands!)
+    r_speed = wt["w_speed"] * np.clip(v_toward, -20.0, 30.0) * far * same_level * 0.02
+    # Gentle shaping to discover simultaneous balanced underbody lift (undF AND undR together) when jumping
+    r_jump = 0.08 * lift_thr_min * need_jump * (horiz_dist < 28.0).astype(np.float32) * np.maximum(0.0, up_y)
+    r_brake = -wt["w_brake"] * np.minimum(speed, 25.0) * close * same_level * 0.03
+    r_hold = wt["w_hold"] * at_pole.astype(np.float32) * 0.35
+    # Allow normal takeoff pitch (up_y >= 0.55) without penalty, hammer tilting/belly-up (< 0.55) and roof hits!
+    r_flip = -wt.get("w_flip", 1.2) * np.maximum(0.0, 0.55 - up_y) * 0.65
     r_roof = -wt.get("w_roof", 2.0) * roof_hit - 18.0 * belly_fail.astype(np.float32)
-    r_succ = wt["w_success"] * captured.astype(np.float32)
+    r_succ = (wt["w_success"] + 20.0 * (goals[:, 1] > 2.0).astype(np.float32)) * captured.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_speed + r_brake + r_hold + r_flip + r_roof + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_speed + r_jump + r_brake + r_hold + r_flip + r_roof + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
         "speed": r_speed,
+        "jump": r_jump,
         "brake": r_brake,
         "hold": r_hold,
         "flip_pen": r_flip,

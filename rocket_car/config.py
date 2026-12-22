@@ -134,8 +134,8 @@ def _default_thruster_force() -> np.ndarray:
             16000.0,  # front (2 front retro nozzles)
             14000.0,  # left (FL + RL lateral nozzles)
             14000.0,  # right (FR + RR lateral nozzles)
-            18000.0,  # underbody front pair (combined 36kN = 3.0g vertical lift)
-            18000.0,  # underbody rear pair
+            24000.0,  # underbody front pair (combined 48kN = 4.0g vertical lift for effortless island jumps)
+            24000.0,  # underbody rear pair
         ],
         dtype=np.float32,
     )
