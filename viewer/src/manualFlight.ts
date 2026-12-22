@@ -1,19 +1,75 @@
 import { VIEWER_CONFIG } from "./config";
 import type { CarState, DebugFrame, WorldData } from "./types";
 
+export interface WeightBoundInfo {
+  low: number;
+  high: number;
+  default: number;
+  description: string;
+}
+
+export interface ServerCatalog {
+  levels: Record<string, { name: string; objective: string; weights: Record<string, WeightBoundInfo> }>;
+  checkpoints: { path: string; label: string; run: string; name: string }[];
+}
+
+export interface TrainHistoryEntry {
+  update: number;
+  steps: number;
+  elapsed_s?: number;
+  sps: number;
+  train_sr: number;
+  eval_sr: number | null;
+  mean_return: number;
+  pg_loss?: number;
+  vf_loss?: number;
+  entropy?: number;
+  kl?: number;
+  difficulty?: number;
+  reward_terms?: Record<string, number>;
+}
+
+export interface TrainStatusPacket {
+  state: "idle" | "training" | "paused" | "done" | "error";
+  level: string;
+  run_dir?: string;
+  update?: number;
+  num_updates?: number;
+  steps?: number;
+  target_steps?: number;
+  sps?: number;
+  mean_return?: number;
+  eval_sr?: number | null;
+  train_sr?: number;
+  best_eval_sr?: number;
+  difficulty?: number;
+  kl?: number;
+  entropy?: number;
+  pg_loss?: number;
+  vf_loss?: number;
+  error?: string;
+  reward_terms?: Record<string, number>;
+  history: TrainHistoryEntry[];
+  catalog?: ServerCatalog;
+}
+
 export interface LiveInitPacket {
   mode: "ai" | "manual";
   level: string;
+  num_cars: number;
   world: WorldData;
   obs_ray_dirs: [number, number, number][];
   obs_ray_max_dist: number;
   thruster_pos: [number, number, number][];
   thruster_dir: [number, number, number][];
   wheel_mounts: [number, number, number][];
+  bounds?: [number, number, number, number, number, number];
+  catalog?: ServerCatalog;
 }
 
 export interface ManualFlightSnapshot {
   car: CarState;
+  cars: CarState[];
   debug: DebugFrame;
   goal?: [number, number, number];
 }
@@ -41,10 +97,19 @@ export class ManualFlightClient {
   public levelName = "";
   private onStatus?: () => void;
   private onInit?: (pkt: LiveInitPacket) => void;
+  private onTrainStatus?: (pkt: TrainStatusPacket) => void;
+  private onCatalog?: (cat: ServerCatalog) => void;
 
-  constructor(onStatus?: () => void, onInit?: (pkt: LiveInitPacket) => void) {
+  constructor(
+    onStatus?: () => void,
+    onInit?: (pkt: LiveInitPacket) => void,
+    onTrainStatus?: (pkt: TrainStatusPacket) => void,
+    onCatalog?: (cat: ServerCatalog) => void
+  ) {
     this.onStatus = onStatus;
     this.onInit = onInit;
+    this.onTrainStatus = onTrainStatus;
+    this.onCatalog = onCatalog;
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
   }
@@ -87,6 +152,9 @@ export class ManualFlightClient {
             type?: string;
             mode?: "ai" | "manual";
             level?: string;
+            num_cars?: number;
+            bounds?: [number, number, number, number, number, number];
+            catalog?: ServerCatalog;
             world?: WorldData;
             obs_ray_dirs?: [number, number, number][];
             obs_ray_max_dist?: number;
@@ -112,6 +180,16 @@ export class ManualFlightClient {
             reward?: number;
             terms?: Record<string, number>;
           };
+          if (msg.type === "train_status") {
+            const pkt = msg as unknown as TrainStatusPacket;
+            if (pkt.catalog) this.onCatalog?.(pkt.catalog);
+            this.onTrainStatus?.(pkt);
+            return;
+          }
+          if (msg.type === "catalog" && msg.catalog) {
+            this.onCatalog?.(msg.catalog);
+            return;
+          }
           if (msg.type === "init" && msg.world) {
             this.mode = msg.mode === "ai" ? "ai" : "manual";
             this.levelName = msg.level ?? "live";
@@ -119,43 +197,112 @@ export class ManualFlightClient {
               this.mode === "ai"
                 ? `AI Live (${this.levelName})`
                 : `Manual Live (${this.levelName})`;
+            if (msg.catalog) this.onCatalog?.(msg.catalog);
             this.onInit?.({
               mode: this.mode,
               level: this.levelName,
+              num_cars: msg.num_cars ?? 1,
               world: msg.world,
               obs_ray_dirs: msg.obs_ray_dirs ?? [],
               obs_ray_max_dist: msg.obs_ray_max_dist ?? 40,
               thruster_pos: msg.thruster_pos ?? VIEWER_CONFIG.car.defaultThrusterPos,
               thruster_dir: msg.thruster_dir ?? VIEWER_CONFIG.car.defaultThrusterDir,
               wheel_mounts: msg.wheel_mounts ?? VIEWER_CONFIG.car.defaultWheelMounts,
+              bounds: (msg as { bounds?: [number, number, number, number, number, number] }).bounds,
+              catalog: msg.catalog,
             });
             this.onStatus?.();
             return;
           }
           if (msg.pos && msg.quat) {
             const vel = msg.vel ?? [0, 0, 0];
+            const car0: CarState = {
+              pos: msg.pos,
+              quat: msg.quat,
+              wheelSpin: msg.wheel_spin ?? [0, 0, 0, 0],
+              wheelSteer: msg.wheel_steer ?? [0, 0],
+              thrusters: msg.thruster_level ?? [0, 0, 0, 0, 0, 0],
+              suctionStrength: msg.suction_strength ?? 0,
+              suctionNormal: msg.suction_normal ?? [0, 1, 0],
+              flags: 1,
+              alive: true,
+              success: false,
+              wheelContact: [
+                Boolean(msg.wheel_contact?.[0]),
+                Boolean(msg.wheel_contact?.[1]),
+                Boolean(msg.wheel_contact?.[2]),
+                Boolean(msg.wheel_contact?.[3]),
+              ],
+              speed: Math.hypot(vel[0], vel[1], vel[2]),
+              reward: msg.reward ?? 0,
+              vel,
+            };
+            const ext = msg as {
+              num_cars?: number;
+              cars_pos?: number[];
+              cars_quat?: number[];
+              cars_wspin?: number[];
+              cars_wsteer?: number[];
+              cars_wc?: number[];
+              cars_thr?: number[];
+              cars_suc?: number[];
+              cars_snorm?: number[];
+            };
+            const cars: CarState[] = [];
+            const nc = ext.num_cars ?? 1;
+            if (ext.cars_pos && ext.cars_quat && ext.cars_pos.length >= nc * 3) {
+              for (let i = 0; i < nc; i++) {
+                if (i === 0) {
+                  cars.push(car0);
+                  continue;
+                }
+                const p3 = i * 3;
+                const q4 = i * 4;
+                const w2 = i * 2;
+                const t6 = i * 6;
+                cars.push({
+                  pos: [ext.cars_pos[p3], ext.cars_pos[p3 + 1], ext.cars_pos[p3 + 2]],
+                  quat: [ext.cars_quat[q4], ext.cars_quat[q4 + 1], ext.cars_quat[q4 + 2], ext.cars_quat[q4 + 3]],
+                  wheelSpin: ext.cars_wspin
+                    ? [ext.cars_wspin[q4], ext.cars_wspin[q4 + 1], ext.cars_wspin[q4 + 2], ext.cars_wspin[q4 + 3]]
+                    : [0, 0, 0, 0],
+                  wheelSteer: ext.cars_wsteer ? [ext.cars_wsteer[w2], ext.cars_wsteer[w2 + 1]] : [0, 0],
+                  thrusters: ext.cars_thr
+                    ? [
+                        ext.cars_thr[t6],
+                        ext.cars_thr[t6 + 1],
+                        ext.cars_thr[t6 + 2],
+                        ext.cars_thr[t6 + 3],
+                        ext.cars_thr[t6 + 4],
+                        ext.cars_thr[t6 + 5],
+                      ]
+                    : [0, 0, 0, 0, 0, 0],
+                  suctionStrength: ext.cars_suc ? ext.cars_suc[i] : 0,
+                  suctionNormal: ext.cars_snorm
+                    ? [ext.cars_snorm[p3], ext.cars_snorm[p3 + 1], ext.cars_snorm[p3 + 2]]
+                    : [0, 1, 0],
+                  flags: 1,
+                  alive: true,
+                  success: false,
+                  wheelContact: ext.cars_wc
+                    ? [
+                        Boolean(ext.cars_wc[q4]),
+                        Boolean(ext.cars_wc[q4 + 1]),
+                        Boolean(ext.cars_wc[q4 + 2]),
+                        Boolean(ext.cars_wc[q4 + 3]),
+                      ]
+                    : [false, false, false, false],
+                  speed: 0,
+                  reward: 0,
+                  vel: [0, 0, 0],
+                });
+              }
+            } else {
+              cars.push(car0);
+            }
             this.latestSnapshot = {
-              car: {
-                pos: msg.pos,
-                quat: msg.quat,
-                wheelSpin: msg.wheel_spin ?? [0, 0, 0, 0],
-                wheelSteer: msg.wheel_steer ?? [0, 0],
-                thrusters: msg.thruster_level ?? [0, 0, 0, 0, 0, 0],
-                suctionStrength: msg.suction_strength ?? 0,
-                suctionNormal: msg.suction_normal ?? [0, 1, 0],
-                flags: 1,
-                alive: true,
-                success: false,
-                wheelContact: [
-                  Boolean(msg.wheel_contact?.[0]),
-                  Boolean(msg.wheel_contact?.[1]),
-                  Boolean(msg.wheel_contact?.[2]),
-                  Boolean(msg.wheel_contact?.[3]),
-                ],
-                speed: Math.hypot(vel[0], vel[1], vel[2]),
-                reward: msg.reward ?? 0,
-                vel,
-              },
+              car: car0,
+              cars,
               debug: {
                 vel,
                 angvel: msg.angvel ?? [0, 0, 0],
@@ -267,6 +414,16 @@ export class ManualFlightClient {
   public sendRandomPole(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.ws.send(JSON.stringify({ type: "random_pole" }));
+  }
+
+  public sendReset(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: "reset" }));
+  }
+
+  public sendCommand(payload: Record<string, unknown>): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify(payload));
   }
 
   public getSnapshot(): ManualFlightSnapshot | null {

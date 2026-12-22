@@ -10,6 +10,7 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 
 import { CarFleetRenderer } from "./carModel";
 import { VIEWER_CONFIG } from "./config";
+import { TrainingControlPanel } from "./controlPanel";
 import { DebuggerOverlay, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
 import { SuctionRenderer } from "./effects/suction";
 import { ThrusterRenderer } from "./effects/thrusters";
@@ -75,8 +76,12 @@ class RocketCarViewer {
 
   private manualFlightMode = false;
   private manualFlight: ManualFlightClient;
+  private controlPanel!: TrainingControlPanel;
+  private elTrainUiBtn!: HTMLButtonElement;
   private movePoleMode = false;
   private liveGoal: [number, number, number] = [0, 0.72, 18];
+  private liveBounds: [number, number, number, number, number, number] = [-250, 250, -10, 40, -250, 250];
+  private liveNumCars = 1;
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
   private readonly floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -189,11 +194,28 @@ class RocketCarViewer {
 
     this.manualFlight = new ManualFlightClient(
       () => this.updateFlightUI(),
-      (pkt) => this.handleLiveInit(pkt)
+      (pkt) => this.handleLiveInit(pkt),
+      (ts) => {
+        this.controlPanel.updateStatus(ts);
+        if (ts.state === "training") {
+          this.elCaption.textContent = `TRAINING (${ts.level}): upd ${ts.update ?? 0}/${ts.num_updates ?? 0} · ${(ts.sps ?? 0).toFixed(0)} sps`;
+          this.elTrainTime.textContent = `ret ${(ts.mean_return ?? 0).toFixed(1)}`;
+        } else if (ts.state === "paused") {
+          this.elCaption.textContent = `PAUSED (${ts.level}): upd ${ts.update ?? 0}/${ts.num_updates ?? 0}`;
+        }
+      },
+      (cat) => this.controlPanel.setCatalog(cat, this.manualFlight.levelName)
     );
 
     this.applyQueryDefaults();
     this.buildHUD();
+    this.controlPanel = new TrainingControlPanel({
+      onSend: (payload) => this.manualFlight.sendCommand(payload),
+      onEnsureLive: () => {
+        if (!this.manualFlightMode) this.toggleManualFlight();
+      },
+    });
+    this.hudRoot.appendChild(this.controlPanel.el);
 
     // Cursor placement preview ring for placing the pole on floors or the floating island
     const hrGeo = new THREE.RingGeometry(0.75, 1.05, 32);
@@ -273,6 +295,8 @@ class RocketCarViewer {
             <button id="flight-btn">Live / Manual</button>
             <button id="move-pole-btn">Move Pole</button>
             <button id="rand-pole-btn">Random Pole</button>
+            <button id="reset-car-btn" title="Reset car(s) to start (R)">Reset Car</button>
+            <button id="train-ui-btn" title="Open/close live training control panel">Train UI</button>
             <button id="png-btn">PNG</button>
             <button id="webm-btn">1080p60 WebM</button>
           </div>
@@ -321,6 +345,7 @@ class RocketCarViewer {
     this.elTelemetryBody = this.hudRoot.querySelector("#telemetry-body")!;
     this.elFlightBtn = this.hudRoot.querySelector("#flight-btn")!;
     this.elFlightStatus = this.hudRoot.querySelector("#flight-status")!;
+    this.elTrainUiBtn = this.hudRoot.querySelector("#train-ui-btn")!;
 
     this.elReplaySelect.addEventListener("change", () => {
       const entry = this.manifest.find((m) => m.id === this.elReplaySelect.value);
@@ -399,6 +424,22 @@ class RocketCarViewer {
         this.manualFlight.sendRandomPole();
       }
     });
+    this.hudRoot.querySelector("#reset-car-btn")!.addEventListener("click", () => {
+      if (!this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
+      if (this.manualFlightMode) {
+        this.manualFlight.sendReset();
+      }
+    });
+    this.elTrainUiBtn.addEventListener("click", () => {
+      const next = !this.controlPanel.isVisible();
+      this.controlPanel.setVisible(next);
+      this.elTrainUiBtn.classList.toggle("active", next);
+      if (next && !this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
+    });
     let downX = 0;
     let downY = 0;
     const pickSurface = (clientX: number, clientY: number): THREE.Vector3 | null => {
@@ -427,11 +468,12 @@ class RocketCarViewer {
       }
       const hit = pickSurface(e.clientX, e.clientY);
       if (hit) {
+        const [xLo, xHi, , , zLo, zHi] = this.liveBounds;
         this.hoverRing.visible = true;
         this.hoverRing.position.set(
-          Math.max(-28, Math.min(28, hit.x)),
+          Math.max(xLo, Math.min(xHi, hit.x)),
           hit.y + 0.06,
-          Math.max(-28, Math.min(28, hit.z))
+          Math.max(zLo, Math.min(zHi, hit.z))
         );
       } else {
         this.hoverRing.visible = false;
@@ -451,9 +493,10 @@ class RocketCarViewer {
       }
       const hit = pickSurface(e.clientX, e.clientY);
       if (hit) {
-        const px = Math.max(-28, Math.min(28, hit.x));
-        const py = Math.max(0.72, Math.min(12.0, hit.y + 0.72));
-        const pz = Math.max(-28, Math.min(28, hit.z));
+        const [xLo, xHi, yLo, yHi, zLo, zHi] = this.liveBounds;
+        const px = Math.max(xLo, Math.min(xHi, hit.x));
+        const py = Math.max(Math.max(0.72, yLo), Math.min(yHi, hit.y + 0.72));
+        const pz = Math.max(zLo, Math.min(zHi, hit.z));
         this.liveGoal = [px, py, pz];
         this.worldVisuals?.setGoalPosition(px, py, pz);
         if (this.manualFlightMode) {
@@ -508,19 +551,25 @@ class RocketCarViewer {
     this.worldVisuals = buildWorldVisuals(pkt.world);
     this.scene.add(this.worldVisuals.group);
     this.liveGoal = [...pkt.world.goal] as [number, number, number];
+    this.liveNumCars = Math.max(1, pkt.num_cars || 1);
+    if (pkt.bounds && pkt.bounds.length === 6) {
+      this.liveBounds = pkt.bounds;
+    } else {
+      this.liveBounds = [-250, 250, -10, 40, -250, 250];
+    }
 
-    this.carStates = [createEmptyCarState()];
-    this.carFleet = new CarFleetRenderer(1, pkt.wheel_mounts);
-    this.thrusters = new ThrusterRenderer(1, pkt.thruster_pos, pkt.thruster_dir);
-    this.suction = new SuctionRenderer(1);
+    this.carStates = Array.from({ length: this.liveNumCars }, () => createEmptyCarState());
+    this.carFleet = new CarFleetRenderer(this.liveNumCars, pkt.wheel_mounts);
+    this.thrusters = new ThrusterRenderer(this.liveNumCars, pkt.thruster_pos, pkt.thruster_dir);
+    this.suction = new SuctionRenderer(this.liveNumCars);
     this.debuggerOverlay = new DebuggerOverlay(pkt.obs_ray_dirs, pkt.obs_ray_max_dist, pkt.wheel_mounts);
     this.scene.add(this.carFleet.group, this.thrusters.group, this.suction.group, this.debuggerOverlay.group);
 
     this.elCaption.textContent =
       pkt.mode === "ai"
-        ? `LIVE AI: ${pkt.level} — Click platform to move pole`
+        ? `LIVE AI (${this.liveNumCars} cars): ${pkt.level} — Click anywhere to move pole`
         : `LIVE MANUAL: ${pkt.level}`;
-    this.elTrainTime.textContent = pkt.mode === "ai" ? "Live policy" : "Keyboard / Gamepad";
+    this.elTrainTime.textContent = pkt.mode === "ai" ? `Live policy · ${this.liveNumCars} cars` : "Keyboard / Gamepad";
 
     // Auto-enable Move Pole when connected to an AI pole-chase server
     if (pkt.mode === "ai") {
@@ -582,6 +631,8 @@ class RocketCarViewer {
       this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
       if (this.query.get("live") === "1" && !this.manualFlightMode) {
         this.toggleManualFlight();
+        this.controlPanel.setVisible(true);
+        this.elTrainUiBtn.classList.add("active");
       }
       this.renderFrame();
       window.__viewerReady = true;
@@ -739,13 +790,17 @@ class RocketCarViewer {
     if (this.manualFlightMode) {
       const snap = this.manualFlight.getSnapshot();
       if (snap) {
-        this.carStates[0] = snap.car;
+        const liveMax = snap.cars.length > 0 ? snap.cars.length : 1;
+        const limit = this.carCountMode === "1" ? 1 : this.carCountMode === "50" ? Math.min(50, liveMax) : liveMax;
+        count = limit;
+        for (let i = 0; i < count; i++) {
+          this.carStates[i] = snap.cars[i] ?? snap.car;
+        }
         dbgFrame = snap.debug;
         if (snap.goal) {
           this.liveGoal = snap.goal;
           this.worldVisuals.setGoalPosition(snap.goal[0], snap.goal[1], snap.goal[2]);
         }
-        count = 1;
       } else {
         sampleCarState(this.replay, this.frameFloat, 0, this.carStates[0]);
         dbgFrame = this.replay.header.debug_car0[Math.floor(this.frameFloat)];

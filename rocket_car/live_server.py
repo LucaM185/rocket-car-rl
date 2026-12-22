@@ -1,8 +1,9 @@
-"""Local WebSocket server for Manual Flight AND interactive AI Pole Chase mode.
+"""Local WebSocket server for Live Simulation (up to 50 cars), Manual Flight,
+AND Live Training Visualization & Control from the Web UI.
 
 Usage:
+  Live AI (50 cars): uv run python -m rocket_car.live_server --level level10_gauntlet --checkpoint runs/level10_gauntlet/final.pt
   Manual flight:     uv run python -m rocket_car.live_server
-  Interactive pole:  uv run python -m rocket_car.live_server --level level9_pole_chase --checkpoint runs/level9_pole_chase/best.pt
 """
 
 from __future__ import annotations
@@ -11,16 +12,136 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import threading
 import time
+from typing import Any
 import numpy as np
 import torch
 
 from .config import ACT_DIM, SimConfig
 from .levels import LEVEL_SPECS
-from .ppo import load_checkpoint
+from .ppo import PPOConfig, load_checkpoint, train_ppo
 from .replay import serialize_world
 from .sim import RocketCarSim
 from .world import WorldGeometry
+
+
+def _compute_world_bounds(world: WorldGeometry) -> list[float]:
+    bx_lo, bx_hi = -35.0, 35.0
+    by_lo, by_hi = -2.0, 20.0
+    bz_lo, bz_hi = -35.0, 35.0
+    if world._boxes:
+        for c, h, _rot, _flags in world._boxes:
+            cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+            hx, hy, hz = float(h[0]), float(h[1]), float(h[2])
+            bx_lo = min(bx_lo, cx - hx)
+            bx_hi = max(bx_hi, cx + hx)
+            by_lo = min(by_lo, cy - hy)
+            by_hi = max(by_hi, cy + hy)
+            bz_lo = min(bz_lo, cz - hz)
+            bz_hi = max(bz_hi, cz + hz)
+    if world._arcs:
+        for c, _rot, params, _flags in world._arcs:
+            cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+            r = float(params[0]) + float(params[2])
+            bx_lo = min(bx_lo, cx - r)
+            bx_hi = max(bx_hi, cx + r)
+            by_lo = min(by_lo, cy - r)
+            by_hi = max(by_hi, cy + r)
+            bz_lo = min(bz_lo, cz - r)
+            bz_hi = max(bz_hi, cz + r)
+    return [bx_lo - 40.0, bx_hi + 40.0, max(-10.0, by_lo - 2.0), by_hi + 20.0, bz_lo - 40.0, bz_hi + 40.0]
+
+
+def _list_checkpoints() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    runs_dir = Path("runs")
+    if not runs_dir.exists():
+        return out
+    for p in sorted(runs_dir.glob("*/*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
+        out.append(
+            {
+                "path": str(p),
+                "label": f"{p.parent.name}/{p.name}",
+                "run": p.parent.name,
+                "name": p.name,
+            }
+        )
+    return out
+
+
+def _build_catalog() -> dict[str, Any]:
+    levels: dict[str, Any] = {}
+    for name, spec in LEVEL_SPECS.items():
+        levels[name] = {
+            "name": name,
+            "objective": spec.objective_text,
+            "weights": {
+                k: {
+                    "low": float(wb.low),
+                    "high": float(wb.high),
+                    "default": float(wb.default),
+                    "description": wb.description,
+                }
+                for k, wb in spec.weight_bounds.items()
+            },
+        }
+    return {
+        "levels": levels,
+        "checkpoints": _list_checkpoints(),
+    }
+
+
+def _pack_state(sim: RocketCarSim, show_n: int, mode_tag: str = "sim") -> dict[str, Any]:
+    n = min(show_n, sim.num_cars)
+    return {
+        "type": "state",
+        "source": mode_tag,
+        "num_cars": n,
+        "pos": sim.pos[0].tolist(),
+        "quat": sim.quat[0].tolist(),
+        "vel": sim.vel[0].tolist(),
+        "angvel": sim.angvel[0].tolist(),
+        "wheel_spin": sim.wheel_spin[0].tolist(),
+        "wheel_steer": sim.wheel_steer[0].tolist(),
+        "wheel_contact": sim.wheel_contact[0].tolist(),
+        "hull_collision": sim.hull_collision[0].tolist(),
+        "thruster_level": sim.thruster_level[0].tolist(),
+        "suction_strength": float(sim.suction_strength[0]),
+        "suction_normal": sim.suction_normal[0].tolist(),
+        "rays": sim.obs[0, 27:43].tolist(),
+        "lidar": [round(float(x), 2) for x in sim.lidar[0]],
+        "peri_lidar": [round(float(x), 2) for x in sim.peri_lidar[0]],
+        "action": sim.prev_action[0].tolist(),
+        "goal": sim.car_goals[0].tolist(),
+        "reward": float(sim.rew[0]),
+        "speed": float(np.linalg.norm(sim.vel[0])),
+        "cars_pos": np.round(sim.pos[:n], 3).reshape(-1).tolist(),
+        "cars_quat": np.round(sim.quat[:n], 4).reshape(-1).tolist(),
+        "cars_wspin": np.round(sim.wheel_spin[:n], 2).reshape(-1).tolist(),
+        "cars_wsteer": np.round(sim.wheel_steer[:n], 3).reshape(-1).tolist(),
+        "cars_wc": sim.wheel_contact[:n].astype(np.uint8).reshape(-1).tolist(),
+        "cars_thr": np.round(sim.thruster_level[:n], 2).reshape(-1).tolist(),
+        "cars_suc": np.round(sim.suction_strength[:n], 2).tolist(),
+        "cars_snorm": np.round(sim.suction_normal[:n], 2).reshape(-1).tolist(),
+    }
+
+
+def _make_init_packet(sim: RocketCarSim, mode: str, level_name: str, show_n: int, bounds: list[float]) -> dict[str, Any]:
+    return {
+        "type": "init",
+        "mode": mode,
+        "level": level_name,
+        "num_cars": show_n,
+        "world": serialize_world(sim),
+        "obs_ray_dirs": sim.config.obs_ray_dirs.tolist(),
+        "obs_ray_max_dist": float(sim.config.obs_ray_max_dist),
+        "thruster_pos": sim.config.thruster_pos.tolist(),
+        "thruster_dir": sim.config.thruster_dir.tolist(),
+        "wheel_mounts": sim.config.wheel_mounts.tolist(),
+        "bounds": bounds,
+        "catalog": _build_catalog(),
+    }
 
 
 async def run_server(
@@ -29,98 +150,357 @@ async def run_server(
     arena: str,
     level: str | None = None,
     checkpoint: str | None = None,
+    num_cars: int | None = None,
 ) -> None:
     try:
         import websockets
     except ImportError as exc:
         raise SystemExit("Install websockets first: `uv add websockets`") from exc
 
-    model = None
-    obs_norm = None
+    init_model = None
+    init_obs_norm = None
+    init_level = level
     if checkpoint:
         ckpt_path = Path(checkpoint)
-        model, obs_norm, ckpt_cfg, _ = load_checkpoint(ckpt_path, torch.device("cpu"))
-        model.eval()
-        if level is None:
-            level = ckpt_cfg.level
-        print(f"Loaded policy checkpoint: {ckpt_path} (level={level})")
+        init_model, init_obs_norm, ckpt_cfg, _ = load_checkpoint(ckpt_path, torch.device("cpu"))
+        init_model.eval()
+        if init_level is None:
+            init_level = ckpt_cfg.level
+        print(f"Loaded policy checkpoint: {ckpt_path} (level={init_level})")
 
-    if level and level in LEVEL_SPECS:
-        world, cfg = LEVEL_SPECS[level].build_world(0.0)
-        cfg.max_episode_steps = 999999
-    else:
-        world = WorldGeometry.flat_platform() if arena == "flat" else WorldGeometry.standard_arena()
-        cfg = SimConfig(max_episode_steps=999999)
+    default_sim_cars = max(1, int(num_cars)) if num_cars is not None else (50 if init_model is not None else 1)
 
     async def handler(ws):
-        sim = RocketCarSim(num_cars=1, world=world, config=cfg, seed=42, auto_reset=False)
-        action = np.zeros((1, ACT_DIM), dtype=np.float32)
-        rng = np.random.default_rng()
-        mode = "ai" if model is not None else "manual"
-        gauntlet_wps = None
-        gauntlet_idx = 0
-        if level == "level10_gauntlet":
-            from .levels import _get_gauntlet_course
-            gauntlet_wps = _get_gauntlet_course().waypoints
-            sim.car_goals[0, :] = np.array(gauntlet_wps[0].pos, dtype=np.float32)
-            sim.sync_pole_obs()
+        loop = asyncio.get_running_loop()
+        send_q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)
 
-        await ws.send(
-            json.dumps(
+        def push_threadsafe(payload: dict[str, Any]) -> None:
+            txt = json.dumps(payload)
+
+            def _put() -> None:
+                if send_q.full():
+                    try:
+                        send_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    send_q.put_nowait(txt)
+                except asyncio.QueueFull:
+                    pass
+
+            loop.call_soon_threadsafe(_put)
+
+        # Shared mutable session state
+        state: dict[str, Any] = {
+            "active_mode": "ai" if init_model is not None else "manual",
+            "level": init_level or ("level10_gauntlet" if arena == "standard" else "level1_drive"),
+            "model": init_model,
+            "obs_norm": init_obs_norm,
+            "sim_cars": default_sim_cars,
+            "preview_mode": "watch",  # watch | fast | max
+            "train_state": "idle",    # idle | training | paused | error | done
+            "train_thread": None,
+            "stop_event": None,
+            "pause_event": None,
+            "save_event": None,
+            "live_weights": {},
+            "train_history": [],
+            "train_run_dir": "",
+            "last_error": "",
+            "manual_pole_active": False,
+            "sim": None,
+            "action": None,
+            "bounds": [-35, 35, -2, 20, -35, 35],
+            "gauntlet_wps": None,
+            "gauntlet_idx": None,
+            "sim_dt": 1.0 / 30.0,
+        }
+        rng = np.random.default_rng()
+
+        def setup_sim(lvl: str, n_cars: int, model_obj: Any, obs_norm_obj: Any, send_init: bool = True) -> None:
+            if lvl in LEVEL_SPECS:
+                world, cfg = LEVEL_SPECS[lvl].build_world(0.0)
+                cfg.max_episode_steps = 999999
+            else:
+                world = WorldGeometry.flat_platform() if arena == "flat" else WorldGeometry.standard_arena()
+                cfg = SimConfig(max_episode_steps=999999)
+            sim = RocketCarSim(num_cars=n_cars, world=world, config=cfg, seed=int(rng.integers(0, 1_000_000)), auto_reset=False)
+            bounds = _compute_world_bounds(world)
+            gauntlet_wps = None
+            gauntlet_idx = np.zeros(n_cars, dtype=np.int32)
+            if lvl == "level10_gauntlet":
+                from .levels import _get_gauntlet_course
+                gauntlet_wps = _get_gauntlet_course().waypoints
+                wp0 = np.array(gauntlet_wps[0].pos, dtype=np.float32)
+                sim.car_goals[:, :] = wp0[None, :]
+                sim.sync_pole_obs()
+            state["level"] = lvl
+            state["sim_cars"] = n_cars
+            state["model"] = model_obj
+            state["obs_norm"] = obs_norm_obj
+            state["active_mode"] = "ai" if model_obj is not None else "manual"
+            state["sim"] = sim
+            state["action"] = np.zeros((n_cars, ACT_DIM), dtype=np.float32)
+            state["bounds"] = bounds
+            state["gauntlet_wps"] = gauntlet_wps
+            state["gauntlet_idx"] = gauntlet_idx
+            state["manual_pole_active"] = False
+            state["sim_dt"] = 1.0 / cfg.policy_hz
+            if send_init:
+                push_threadsafe(_make_init_packet(sim, state["active_mode"], lvl, n_cars, bounds))
+
+        def reset_all_cars() -> None:
+            sim = state["sim"]
+            if sim is None:
+                return
+            state["manual_pole_active"] = False
+            sim.reset(seed=int(rng.integers(0, 1_000_000)))
+            gwps = state["gauntlet_wps"]
+            if gwps is not None:
+                state["gauntlet_idx"].fill(0)
+                sim.car_goals[:, :] = np.array(gwps[0].pos, dtype=np.float32)[None, :]
+                sim.sync_pole_obs()
+
+        def stop_training_sync() -> None:
+            ev = state.get("stop_event")
+            if ev is not None:
+                ev.set()
+            pv = state.get("pause_event")
+            if pv is not None:
+                pv.clear()
+            th = state.get("train_thread")
+            if th is not None and th.is_alive():
+                th.join(timeout=8.0)
+            state["train_thread"] = None
+
+        def start_training(cfg_msg: dict[str, Any]) -> None:
+            stop_training_sync()
+            lvl = str(cfg_msg.get("level", state["level"]))
+            if lvl not in LEVEL_SPECS:
+                lvl = "level10_gauntlet"
+            t_cars = max(64, min(2048, int(cfg_msg.get("num_cars", 512))))
+            total_steps = max(65536, int(cfg_msg.get("total_steps", 2_000_000)))
+            lr = float(cfg_msg.get("lr", 3e-4))
+            device = str(cfg_msg.get("device", "mps"))
+            if device not in ("mps", "cpu", "auto"):
+                device = "mps"
+            curriculum = bool(cfg_msg.get("curriculum", False))
+            recovery_spawns = bool(cfg_msg.get("recovery_spawns", lvl == "level10_gauntlet"))
+            seed = int(cfg_msg.get("seed", int(rng.integers(0, 9999))))
+            preview_mode = str(cfg_msg.get("preview_mode", state["preview_mode"]))
+            if preview_mode not in ("watch", "fast", "max"):
+                preview_mode = "watch"
+            state["preview_mode"] = preview_mode
+
+            raw_weights = cfg_msg.get("reward_weights") or {}
+            live_weights = {k: float(v) for k, v in raw_weights.items() if k in LEVEL_SPECS[lvl].weight_bounds}
+            state["live_weights"] = live_weights
+            state["train_history"] = []
+            state["last_error"] = ""
+            state["train_state"] = "training"
+            state["active_mode"] = "train"
+            state["level"] = lvl
+
+            stamp = time.strftime("%H%M%S")
+            run_dir = Path("runs") / f"ui_{lvl}_{stamp}"
+            state["train_run_dir"] = str(run_dir)
+
+            stop_ev = threading.Event()
+            pause_ev = threading.Event()
+            save_ev = threading.Event()
+            state["stop_event"] = stop_ev
+            state["pause_event"] = pause_ev
+            state["save_event"] = save_ev
+
+            # Send matching world init packet immediately so the 3D scene swaps to the trained level!
+            world_preview, cfg_preview = LEVEL_SPECS[lvl].build_world(0.0)
+            tmp_sim = RocketCarSim(num_cars=50, world=world_preview, config=cfg_preview, seed=seed, auto_reset=False)
+            bounds = _compute_world_bounds(world_preview)
+            state["bounds"] = bounds
+            push_threadsafe(_make_init_packet(tmp_sim, "ai", lvl, 50, bounds))
+            push_threadsafe(
                 {
-                    "type": "init",
-                    "mode": mode,
-                    "level": level or arena,
-                    "world": serialize_world(sim),
-                    "obs_ray_dirs": sim.config.obs_ray_dirs.tolist(),
-                    "obs_ray_max_dist": float(sim.config.obs_ray_max_dist),
-                    "thruster_pos": sim.config.thruster_pos.tolist(),
-                    "thruster_dir": sim.config.thruster_dir.tolist(),
-                    "wheel_mounts": sim.config.wheel_mounts.tolist(),
+                    "type": "train_status",
+                    "state": "training",
+                    "level": lvl,
+                    "run_dir": str(run_dir),
+                    "update": 0,
+                    "num_updates": max(1, total_steps // (t_cars * 64)),
+                    "steps": 0,
+                    "target_steps": total_steps,
+                    "sps": 0,
+                    "mean_return": 0,
+                    "eval_sr": 0,
+                    "train_sr": 0,
+                    "best_eval_sr": 0,
+                    "difficulty": 0,
+                    "history": [],
+                    "reward_terms": {},
+                    "catalog": _build_catalog(),
                 }
             )
-        )
 
-        async def recv_loop():
-            nonlocal action
+            last_frame_ts = [0.0]
+
+            def on_step(env: Any, upd: int, num_upd: int, t_i: int, t_max: int) -> None:
+                pm = state["preview_mode"]
+                now = time.perf_counter()
+                if pm == "max":
+                    if t_i != t_max - 1:
+                        return
+                elif pm == "fast":
+                    if t_i % 4 != 0 or now - last_frame_ts[0] < 0.05:
+                        return
+                else:  # watch
+                    if now - last_frame_ts[0] < 0.045:
+                        return
+                    time.sleep(0.012)  # gentle pacing so cars read smoothly in 3D
+                last_frame_ts[0] = now
+                push_threadsafe(_pack_state(env.sim, 50, mode_tag="train"))
+
+            def on_update(info: dict[str, Any]) -> None:
+                state["train_history"].append(info)
+                if len(state["train_history"]) > 250:
+                    state["train_history"] = state["train_history"][-250:]
+                push_threadsafe(
+                    {
+                        "type": "train_status",
+                        "state": "paused" if pause_ev.is_set() else "training",
+                        "level": lvl,
+                        "run_dir": str(run_dir),
+                        "update": info["update"],
+                        "num_updates": info["num_updates"],
+                        "steps": info["steps"],
+                        "target_steps": info["target_steps"],
+                        "sps": info["sps"],
+                        "mean_return": info["mean_return"],
+                        "eval_sr": info["eval_sr"],
+                        "train_sr": info["train_sr"],
+                        "best_eval_sr": info["best_eval_sr"],
+                        "difficulty": info["difficulty"],
+                        "kl": info["kl"],
+                        "entropy": info["entropy"],
+                        "pg_loss": info["pg_loss"],
+                        "vf_loss": info["vf_loss"],
+                        "reward_terms": info["reward_terms"],
+                        "history": state["train_history"],
+                    }
+                )
+
+            def worker() -> None:
+                try:
+                    ppo_cfg = PPOConfig(
+                        level=lvl,
+                        seed=seed,
+                        num_cars=t_cars,
+                        rollout_steps=64,
+                        total_steps=total_steps,
+                        lr=lr,
+                        device=device,
+                        curriculum=curriculum,
+                        eval_interval=max(4, min(10, (total_steps // (t_cars * 64)) // 6 or 4)),
+                        replay_interval=999999,  # live UI already visualizes training!
+                    )
+                    summary = train_ppo(
+                        ppo_cfg,
+                        run_dir=run_dir,
+                        reward_weights=dict(live_weights),
+                        verbose=False,
+                        record_replays=False,
+                        stop_event=stop_ev,
+                        pause_event=pause_ev,
+                        save_event=save_ev,
+                        on_step=on_step,
+                        on_update=on_update,
+                        live_weights=live_weights,
+                        recovery_spawns=recovery_spawns,
+                    )
+                    fin_path = run_dir / "final.pt"
+                    if fin_path.exists() and not stop_ev.is_set():
+                        m, on, _, _ = load_checkpoint(fin_path, torch.device("cpu"))
+                        m.eval()
+                        setup_sim(lvl, 50, m, on, send_init=False)
+                    state["train_state"] = "done" if not stop_ev.is_set() else "idle"
+                    push_threadsafe(
+                        {
+                            "type": "train_status",
+                            "state": state["train_state"],
+                            "level": lvl,
+                            "run_dir": str(run_dir),
+                            "best_eval_sr": summary.get("best_eval_sr", 0.0),
+                            "history": state["train_history"],
+                            "catalog": _build_catalog(),
+                        }
+                    )
+                except Exception as exc:
+                    state["train_state"] = "error"
+                    state["last_error"] = str(exc)
+                    push_threadsafe(
+                        {
+                            "type": "train_status",
+                            "state": "error",
+                            "level": lvl,
+                            "error": str(exc),
+                            "history": state["train_history"],
+                            "catalog": _build_catalog(),
+                        }
+                    )
+
+            th = threading.Thread(target=worker, daemon=True)
+            state["train_thread"] = th
+            th.start()
+
+        # Initialize default simulation scene
+        setup_sim(state["level"], default_sim_cars, init_model, init_obs_norm, send_init=True)
+        push_threadsafe({"type": "train_status", "state": "idle", "level": state["level"], "history": [], "catalog": _build_catalog()})
+
+        async def sender_loop() -> None:
+            while True:
+                txt = await send_q.get()
+                await ws.send(txt)
+
+        async def recv_loop() -> None:
             async for msg in ws:
                 data = json.loads(msg)
                 mtype = data.get("type")
                 if mtype in ("action", "control"):
                     arr = data.get("action", [])
-                    if len(arr) == ACT_DIM and model is None:
-                        action[0, :] = np.clip(np.array(arr, dtype=np.float32), -1.0, 1.0)
+                    if state["active_mode"] == "manual" and len(arr) == ACT_DIM and state["action"] is not None:
+                        state["action"][:, :] = np.clip(np.array(arr, dtype=np.float32), -1.0, 1.0)[None, :]
                     if data.get("reset"):
+                        reset_all_cars()
+                    if data.get("ceiling_test") and state["sim"] is not None:
+                        sim = state["sim"]
                         sim.reset()
-                        if gauntlet_wps:
-                            gauntlet_idx = 0
-                            sim.car_goals[0, :] = np.array(gauntlet_wps[0].pos, dtype=np.float32)
-                            sim.sync_pole_obs()
-                    if data.get("ceiling_test"):
-                        sim.reset()
-                        sim.pos[0, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)
-                        sim.quat[0, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+                        sim.pos[:, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)[None, :]
+                        sim.quat[:, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)[None, :]
                 elif mtype == "reset":
+                    reset_all_cars()
+                elif mtype == "ceiling_test" and state["sim"] is not None:
+                    sim = state["sim"]
                     sim.reset()
-                elif mtype == "ceiling_test":
-                    sim.reset()
-                    sim.pos[0, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)
-                    sim.quat[0, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-                elif mtype == "set_pole":
+                    sim.pos[:, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)[None, :]
+                    sim.quat[:, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)[None, :]
+                elif mtype == "set_pole" and state["sim"] is not None:
                     pos_arr = data.get("pos", [])
                     if len(pos_arr) == 3:
-                        px = float(np.clip(pos_arr[0], -28.0, 28.0))
-                        py = float(np.clip(pos_arr[1], 0.3, 12.0))
-                        pz = float(np.clip(pos_arr[2], -28.0, 28.0))
-                        sim.car_goals[0, :] = np.array([px, py, pz], dtype=np.float32)
+                        bx_lo, bx_hi, by_lo, by_hi, bz_lo, bz_hi = state["bounds"]
+                        px = float(np.clip(pos_arr[0], bx_lo, bx_hi))
+                        py = float(np.clip(pos_arr[1], by_lo, by_hi))
+                        pz = float(np.clip(pos_arr[2], bz_lo, bz_hi))
+                        state["manual_pole_active"] = True
+                        sim = state["sim"]
+                        sim.car_goals[:, :] = np.array([px, py, pz], dtype=np.float32)[None, :]
                         sim.sync_pole_obs()
-                elif mtype == "random_pole":
-                    if level == "level9_pole_chase" and rng.random() < 0.60:
-                        islands = (
-                            (-14.0, 14.0, 5.5, 3.42),
-                            (14.0, 14.0, 6.0, 5.92),
-                            (0.0, -16.0, 5.5, 8.42),
-                        )
+                elif mtype == "random_pole" and state["sim"] is not None:
+                    state["manual_pole_active"] = True
+                    lvl = state["level"]
+                    gwps = state["gauntlet_wps"]
+                    if lvl == "level10_gauntlet" and gwps is not None:
+                        wp = gwps[int(rng.integers(0, len(gwps)))]
+                        gx, gy, gz = wp.pos
+                    elif lvl == "level9_pole_chase" and rng.random() < 0.60:
+                        islands = ((-14.0, 14.0, 5.5, 3.42), (14.0, 14.0, 6.0, 5.92), (0.0, -16.0, 5.5, 8.42))
                         ix, iz, hs, gy = islands[int(rng.integers(0, len(islands)))]
                         gx = float(rng.uniform(ix - hs, ix + hs))
                         gz = float(rng.uniform(iz - hs, iz + hs))
@@ -128,74 +508,126 @@ async def run_server(
                         gx = float(rng.uniform(-22.0, 22.0))
                         gy = 0.72
                         gz = float(rng.uniform(-22.0, 22.0))
-                    sim.car_goals[0, :] = np.array([gx, gy, gz], dtype=np.float32)
+                    sim = state["sim"]
+                    sim.car_goals[:, :] = np.array([gx, gy, gz], dtype=np.float32)[None, :]
                     sim.sync_pole_obs()
+                elif mtype == "start_train":
+                    start_training(data)
+                elif mtype == "stop_train":
+                    stop_training_sync()
+                    state["train_state"] = "idle"
+                    if state["sim"] is not None:
+                        state["active_mode"] = "ai" if state["model"] is not None else "manual"
+                    push_threadsafe({"type": "train_status", "state": "idle", "level": state["level"], "history": state["train_history"], "catalog": _build_catalog()})
+                elif mtype == "pause_train":
+                    pv = state.get("pause_event")
+                    if pv is not None:
+                        pv.set()
+                        state["train_state"] = "paused"
+                        push_threadsafe({"type": "train_status", "state": "paused", "level": state["level"], "history": state["train_history"]})
+                elif mtype == "resume_train":
+                    pv = state.get("pause_event")
+                    if pv is not None:
+                        pv.clear()
+                        state["train_state"] = "training"
+                        push_threadsafe({"type": "train_status", "state": "training", "level": state["level"], "history": state["train_history"]})
+                elif mtype == "save_checkpoint":
+                    sv = state.get("save_event")
+                    if sv is not None:
+                        sv.set()
+                elif mtype == "set_weights":
+                    weights = data.get("weights") or {}
+                    for k, v in weights.items():
+                        state["live_weights"][k] = float(v)
+                elif mtype == "set_preview_mode":
+                    pm = str(data.get("preview_mode", "watch"))
+                    if pm in ("watch", "fast", "max"):
+                        state["preview_mode"] = pm
+                elif mtype == "start_sim":
+                    stop_training_sync()
+                    state["train_state"] = "idle"
+                    lvl = str(data.get("level", state["level"]))
+                    ckpt = data.get("checkpoint") or ""
+                    n_c = max(1, min(100, int(data.get("num_cars", 50))))
+                    if ckpt:
+                        m, on, ck_cfg, _ = load_checkpoint(Path(ckpt), torch.device("cpu"))
+                        m.eval()
+                        if not data.get("level"):
+                            lvl = ck_cfg.level
+                        setup_sim(lvl, n_c, m, on, send_init=True)
+                    else:
+                        setup_sim(lvl, n_c, None, None, send_init=True)
+                    push_threadsafe({"type": "train_status", "state": "idle", "level": lvl, "history": state["train_history"], "catalog": _build_catalog()})
+                elif mtype == "list_catalog":
+                    push_threadsafe({"type": "catalog", "catalog": _build_catalog()})
 
+        send_task = asyncio.create_task(sender_loop())
         recv_task = asyncio.create_task(recv_loop())
-        dt_target = 1.0 / cfg.policy_hz
         try:
             while True:
                 t0 = time.perf_counter()
-                if model is not None and obs_norm is not None:
-                    with torch.no_grad():
-                        norm_o = obs_norm.normalize(sim.obs)
-                        l_t = torch.from_numpy(sim.lidar) if model.use_vision else None
-                        p_t = torch.from_numpy(sim.peri_lidar) if model.use_peri else None
-                        act_t, _, _ = model.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
-                        action[0, :] = act_t.numpy()[0]
-
-                sim.step(action)
-                if gauntlet_wps is not None and gauntlet_idx < len(gauntlet_wps) - 1:
-                    wp = gauntlet_wps[gauntlet_idx]
-                    d_wp = float(np.linalg.norm(sim.pos[0] - np.array(wp.pos, dtype=np.float32)))
-                    if d_wp <= wp.radius:
-                        gauntlet_idx += 1
-                        sim.car_goals[0, :] = np.array(gauntlet_wps[gauntlet_idx].pos, dtype=np.float32)
-                        sim.sync_pole_obs()
-                pkt = {
-                    "type": "state",
-                    "pos": sim.pos[0].tolist(),
-                    "quat": sim.quat[0].tolist(),
-                    "vel": sim.vel[0].tolist(),
-                    "angvel": sim.angvel[0].tolist(),
-                    "wheel_spin": sim.wheel_spin[0].tolist(),
-                    "wheel_steer": sim.wheel_steer[0].tolist(),
-                    "wheel_contact": sim.wheel_contact[0].tolist(),
-                    "hull_collision": sim.hull_collision[0].tolist(),
-                    "thruster_level": sim.thruster_level[0].tolist(),
-                    "suction_strength": float(sim.suction_strength[0]),
-                    "suction_normal": sim.suction_normal[0].tolist(),
-                    "rays": sim.obs[0, 27:43].tolist(),
-                    "lidar": [round(float(x), 2) for x in sim.lidar[0]],
-                    "peri_lidar": [round(float(x), 2) for x in sim.peri_lidar[0]],
-                    "action": sim.prev_action[0].tolist(),
-                    "goal": sim.car_goals[0].tolist(),
-                    "reward": float(sim.rew[0]),
-                    "speed": float(np.linalg.norm(sim.vel[0])),
-                }
-                await ws.send(json.dumps(pkt))
-                sleep_s = dt_target - (time.perf_counter() - t0)
-                if sleep_s > 0:
-                    await asyncio.sleep(sleep_s)
+                if state["active_mode"] in ("ai", "manual") and state["sim"] is not None:
+                    sim = state["sim"]
+                    act_arr = state["action"]
+                    m = state["model"]
+                    on = state["obs_norm"]
+                    if m is not None and on is not None:
+                        with torch.no_grad():
+                            norm_o = on.normalize(sim.obs)
+                            l_t = torch.from_numpy(sim.lidar) if m.use_vision else None
+                            p_t = torch.from_numpy(sim.peri_lidar) if m.use_peri else None
+                            act_t, _, _ = m.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
+                            act_arr[:, :] = act_t.numpy()
+                    sim.step(act_arr)
+                    gwps = state["gauntlet_wps"]
+                    if gwps is not None and not state["manual_pole_active"]:
+                        changed = False
+                        max_wi = len(gwps) - 1
+                        gidx = state["gauntlet_idx"]
+                        for i in range(sim.num_cars):
+                            wi = int(gidx[i])
+                            if wi < max_wi:
+                                wp = gwps[wi]
+                                dx = float(sim.pos[i, 0]) - wp.pos[0]
+                                dy = float(sim.pos[i, 1]) - wp.pos[1]
+                                dz = float(sim.pos[i, 2]) - wp.pos[2]
+                                if dx * dx + dy * dy + dz * dz <= wp.radius * wp.radius:
+                                    wi += 1
+                                    gidx[i] = wi
+                                    sim.car_goals[i, :] = np.array(gwps[wi].pos, dtype=np.float32)
+                                    changed = True
+                        if changed:
+                            sim.sync_pole_obs()
+                    push_threadsafe(_pack_state(sim, sim.num_cars, mode_tag=state["active_mode"]))
+                    sleep_s = state["sim_dt"] - (time.perf_counter() - t0)
+                    await asyncio.sleep(max(0.005, sleep_s))
+                else:
+                    await asyncio.sleep(0.05)
         except Exception:
             pass
         finally:
+            stop_training_sync()
+            send_task.cancel()
             recv_task.cancel()
 
-    print(f"Live WebSocket server listening on ws://{host}:{port} (level={level or arena}, mode={'AI' if model else 'manual'})")
+    print(
+        f"Live WebSocket server listening on ws://{host}:{port} "
+        f"(level={init_level or arena}, mode={'AI' if init_model else 'manual'}, cars={default_sim_cars})"
+    )
     async with websockets.serve(handler, host, port):
         await asyncio.Future()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Manual flight / interactive AI pole chase WebSocket server.")
+    parser = argparse.ArgumentParser(description="Live Simulation, Manual Flight & Training Control WebSocket server.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--arena", choices=["flat", "standard"], default="standard")
     parser.add_argument("--level", choices=list(LEVEL_SPECS), default=None)
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to trained .pt policy checkpoint")
+    parser.add_argument("--num-cars", type=int, default=None, help="Number of live cars (default: 50 AI / 1 manual)")
     args = parser.parse_args()
-    asyncio.run(run_server(args.host, args.port, args.arena, level=args.level, checkpoint=args.checkpoint))
+    asyncio.run(run_server(args.host, args.port, args.arena, level=args.level, checkpoint=args.checkpoint, num_cars=args.num_cars))
 
 
 if __name__ == "__main__":

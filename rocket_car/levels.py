@@ -150,6 +150,7 @@ class LevelEnv:
         difficulty: float = 0.0,
         reward_weights: dict[str, float] | None = None,
         dynamic_pole: bool = True,
+        recovery_spawns: bool = False,
     ) -> None:
         if level_name not in LEVEL_SPECS:
             raise ValueError(f"Unknown level '{level_name}'. Available: {list(LEVEL_SPECS)}")
@@ -159,6 +160,7 @@ class LevelEnv:
         self.seed = int(seed)
         self.difficulty = float(np.clip(difficulty, 0.0, 1.0))
         self.dynamic_pole = bool(dynamic_pole)
+        self.recovery_spawns = bool(recovery_spawns)
         self._pole_rng = np.random.default_rng(self.seed + 1337)
         if level_name not in LEVEL_SPECS:
             raise ValueError(f"Unknown level '{level_name}'. Available: {list(LEVEL_SPECS)}")
@@ -464,6 +466,31 @@ class LevelEnv:
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
         if self.level_name == "level10_gauntlet":
             self._sync_gauntlet_waypoints(mask)
+            # Recovery training: 15% of resets start slightly below/off-edge so the car learns to climb back up!
+            if self.recovery_spawns:
+                rec_mask = self._pole_rng.random(idxs.size) < 0.15
+                rec_idxs = idxs[rec_mask]
+                if rec_idxs.size > 0:
+                    side = np.where(self._pole_rng.random(rec_idxs.size) < 0.5, -1.0, 1.0).astype(np.float32)
+                    self.sim.pos[rec_idxs, 0] = side * self._pole_rng.uniform(4.2, 8.5, size=rec_idxs.size).astype(np.float32)
+                    self.sim.pos[rec_idxs, 1] = self._pole_rng.uniform(-3.0, -0.6, size=rec_idxs.size).astype(np.float32)
+                    self.sim.pos[rec_idxs, 2] = self._pole_rng.uniform(2.0, 22.0, size=rec_idxs.size).astype(np.float32)
+                    # Mild tilt/yaw so it practices leveling while boosting back up
+                    tilt = self._pole_rng.uniform(-0.28, 0.28, size=rec_idxs.size).astype(np.float32)
+                    ryaw = self._pole_rng.uniform(-0.4, 0.4, size=rec_idxs.size).astype(np.float32)
+                    cy, sy_q = np.cos(0.5 * ryaw), np.sin(0.5 * ryaw)
+                    cr, sr = np.cos(0.5 * tilt), np.sin(0.5 * tilt)
+                    self.sim.quat[rec_idxs, 0] = cy * cr
+                    self.sim.quat[rec_idxs, 1] = 0.0
+                    self.sim.quat[rec_idxs, 2] = sy_q * cr
+                    self.sim.quat[rec_idxs, 3] = cy * sr
+                    self.sim.obs[rec_idxs, 12] = self.sim.pos[rec_idxs, 1] / np.float32(20.0)
+                    self.state.prev_dist[rec_idxs] = np.linalg.norm(
+                        self.sim.pos[rec_idxs] - self.sim.car_goals[rec_idxs], axis=1
+                    ).astype(np.float32)
+                    self.state.prev_vert_err[rec_idxs] = np.abs(
+                        self.sim.car_goals[rec_idxs, 1] - self.sim.pos[rec_idxs, 1]
+                    ).astype(np.float32)
             self.sim.sync_pole_obs()
         if self.level_name == "level9_pole_chase":
             if self.dynamic_pole:
@@ -1059,9 +1086,12 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     wps = course.waypoints
     n_wp = len(wps)
     pos = env.sim.pos
+    vel = env.sim.vel
+    quat = env.sim.quat
     goals = env.sim.car_goals
-    up_y = _body_up_y(env.sim.quat)
+    up_y = _body_up_y(quat)
     suc = env.sim.suction_strength
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
 
     diff = goals - pos
     dist = np.linalg.norm(diff, axis=1).astype(np.float32)
@@ -1079,9 +1109,32 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     kind_code = np.array([{"floor": 0, "island": 0, "air": 1, "wall": 2, "ceiling": 3}.get(wp.kind, 0) for wp in wps], dtype=np.int32)[wi]
     is_stunt_surface = (kind_code == 2) | (kind_code == 3)
     is_flat_surface = kind_code == 0
+    non_stunt = (~is_stunt_surface).astype(np.float32)
+
+    # Track belly-up inversion on non-stunt sections (prevent staying upside-down under/on platforms)
+    inverted = (up_y < -0.25) & (~is_stunt_surface)
+    env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
+    belly_fail = env.state.inverted_steps >= 25  # ~0.83s upside-down => terminal fail
+
+    # Body +Z forward axis (horizontal projection) for straightness alignment on flat/slalom sections
+    qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
+    fwd_x = 2.0 * (qx * qz + qw * qy)
+    fwd_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+    h_dist = np.hypot(diff[:, 0], diff[:, 2]).astype(np.float32) + 1e-4
+    align = np.clip((fwd_x * diff[:, 0] + fwd_z * diff[:, 2]) / h_dist, -1.0, 1.0).astype(np.float32)
+
+    # Hull collisions: penalize roof (TOP) slams and sideways hull scraping on non-stunt sections
+    roof_hit = env.sim.hull_collision[:, 4]
+    any_hull = env.sim.hull_collision[:, 6]
+
+    # Negative reward whenever below platform deck height (y < 0) + upward recovery shaping!
+    below_flag = (pos[:, 1] < -0.15).astype(np.float32)
+    depth_below = np.maximum(0.0, 0.0 - pos[:, 1]).astype(np.float32)
+    delta_y = np.clip(pos[:, 1] - pre_pos[:, 1], -2.0, 2.0).astype(np.float32)
+    lift_thr_min = np.minimum(env.sim.thruster_level[:, 4], env.sim.thruster_level[:, 5])
 
     reached_wp = dist <= radii
-    finished = reached_wp & (env.state.wp_idx >= n_wp - 1) & (~fell_mask)
+    finished = reached_wp & (env.state.wp_idx >= n_wp - 1) & (~fell_mask) & (~belly_fail)
     advance_mask = reached_wp & (env.state.wp_idx < n_wp - 1)
 
     if np.any(advance_mask):
@@ -1089,30 +1142,39 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
         env._sync_gauntlet_waypoints(advance_mask)
 
-    # Suction bonus on wall/ceiling sections; anti-flip penalty only on flat floor/island sections!
     r_prog = wt["w_progress"] * delta_dist
-    r_vert = 0.8 * delta_vert
+    r_vert = 1.0 * delta_vert
     r_stage = wt["w_stage"] * advance_mask.astype(np.float32)
     r_suction = wt["w_suction"] * suc * is_stunt_surface.astype(np.float32) * 0.25
-    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.35 - up_y) * is_flat_surface.astype(np.float32) * 0.35
+    # Stronger upright/straightness shaping so cars don't drive crookedly or wedge sideways
+    r_straight = wt.get("w_straight", 0.04) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.78 - up_y) * non_stunt * 0.75
+    r_scrape = -wt.get("w_scrape", 0.15) * any_hull * non_stunt - 2.0 * roof_hit * non_stunt - 18.0 * belly_fail.astype(np.float32)
+    # Strong negative reward for being below the platform + balanced lift recovery back up
+    r_below = -wt.get("w_below", 0.45) * below_flag - 0.18 * depth_below
+    r_recover = (2.2 * delta_y + 0.12 * lift_thr_min * np.maximum(0.0, up_y)) * below_flag
     r_succ = wt["w_success"] * finished.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_stage + r_suction + r_flip + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
         "stage": r_stage,
         "suction": r_suction,
+        "straight": r_straight,
         "flip_pen": r_flip,
+        "scrape_pen": r_scrape,
+        "below_pen": r_below,
+        "recover": r_recover,
         "success": r_succ,
         "fall": r_fall,
         "time": r_time,
         "ctrl": r_ctrl,
     }
-    fail = np.zeros_like(finished)
+    fail = belly_fail
     return rew, terms, finished, fail
 
 
@@ -1215,7 +1277,10 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_progress": WeightBound(0.5, 5.0, 1.5, "Delta-distance progress to active waypoint"),
             "w_stage": WeightBound(5.0, 40.0, 20.0, "Bonus per waypoint reached"),
             "w_suction": WeightBound(0.0, 6.0, 2.0, "Suction engagement reward on wall/ceiling sections"),
-            "w_flip": WeightBound(0.0, 4.0, 0.8, "Anti-flip penalty on flat floor/island sections"),
+            "w_flip": WeightBound(0.2, 5.0, 1.4, "Anti-tilt/flip penalty on non-stunt sections"),
+            "w_straight": WeightBound(0.0, 0.3, 0.04, "Heading straightness reward while moving toward waypoint"),
+            "w_scrape": WeightBound(0.0, 1.0, 0.15, "Hull-scraping penalty on non-stunt sections"),
+            "w_below": WeightBound(0.0, 2.0, 0.45, "Per-step negative reward for being below platform height"),
             "w_success": WeightBound(20.0, 100.0, 60.0, "Terminal finish bonus"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
             "w_time": WeightBound(0.0, 0.05, 0.005, "Per-step time cost"),

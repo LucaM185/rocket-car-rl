@@ -445,6 +445,13 @@ def train_ppo(
     reward_weights: dict[str, float] | None = None,
     verbose: bool = True,
     record_replays: bool = True,
+    stop_event: Any = None,
+    pause_event: Any = None,
+    save_event: Any = None,
+    on_step: Any = None,
+    on_update: Any = None,
+    live_weights: dict[str, float] | None = None,
+    recovery_spawns: bool | None = None,
 ) -> dict[str, Any]:
     """Run PPO training and return full history + final eval summary."""
     configure_threads(ThreadConfig(numba_threads=cfg.numba_threads, torch_threads=cfg.torch_threads))
@@ -474,6 +481,7 @@ def train_ppo(
         seed=cfg.seed,
         difficulty=cfg.difficulty,
         reward_weights=reward_weights,
+        recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
     )
     model = ActorCritic(OBS_DIM, ACT_DIM, cfg.hidden_dim, use_vision=cfg.use_vision, use_peri=cfg.use_peri).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
@@ -516,11 +524,33 @@ def train_ppo(
         if "cpu" in dev_choice:
             print(f"[DeviceBench] {dev_choice}")
 
+    stopped_early = False
     for upd in range(1, num_updates + 1):
+        if stop_event is not None and stop_event.is_set():
+            stopped_early = True
+            break
+        if live_weights:
+            for wk, wv in list(live_weights.items()):
+                if wk in env.reward_weights:
+                    env.reward_weights[wk] = float(wv)
         term_accum: dict[str, list[float]] = {}
 
         # --- Rollout collection ---
         for t in range(T):
+            while pause_event is not None and pause_event.is_set():
+                if stop_event is not None and stop_event.is_set():
+                    stopped_early = True
+                    break
+                time.sleep(0.05)
+            if stopped_early:
+                break
+            if stop_event is not None and stop_event.is_set():
+                stopped_early = True
+                break
+            if live_weights:
+                for wk, wv in list(live_weights.items()):
+                    if wk in env.reward_weights:
+                        env.reward_weights[wk] = float(wv)
             ti0 = time.perf_counter()
             norm_obs = obs_norm.normalize(obs)
             buf_obs[t] = norm_obs
@@ -565,7 +595,11 @@ def train_ppo(
             obs_norm.update(obs)
             for k, v in info["reward_terms"].items():
                 term_accum.setdefault(k, []).append(v)
+            if on_step is not None:
+                on_step(env, upd, num_updates, t, T)
 
+        if stopped_early:
+            break
         tot_steps += T * N
 
         # --- GAE with proper termination vs truncation bootstrapping ---
@@ -691,23 +725,42 @@ def train_ppo(
                     f"t_sim={tot_sim_s:.1f}s t_inf={tot_inf_s:.1f}s t_upd={tot_upd_s:.1f}s"
                 )
 
-        history.append(
-            {
-                "update": upd,
-                "steps": tot_steps,
-                "elapsed_s": round(elapsed, 2),
-                "sps": round(sps, 1),
-                "train_sr": round(train_sr, 4),
-                "eval_sr": None if eval_sr is None else round(eval_sr, 4),
-                "mean_return": round(mean_ret, 3),
-                "pg_loss": round(float(np.mean(pg_losses)) if pg_losses else 0.0, 5),
-                "vf_loss": round(float(np.mean(vf_losses)) if vf_losses else 0.0, 5),
-                "entropy": round(float(np.mean(ent_vals)) if ent_vals else 0.0, 4),
-                "kl": round(float(np.mean(kl_vals)) if kl_vals else 0.0, 5),
-                "difficulty": round(env.difficulty, 3),
-                "reward_terms": {k: round(v, 5) for k, v in mean_terms.items()},
-            }
-        )
+        hist_entry = {
+            "update": upd,
+            "steps": tot_steps,
+            "elapsed_s": round(elapsed, 2),
+            "sps": round(sps, 1),
+            "train_sr": round(train_sr, 4),
+            "eval_sr": None if eval_sr is None else round(eval_sr, 4),
+            "mean_return": round(mean_ret, 3),
+            "pg_loss": round(float(np.mean(pg_losses)) if pg_losses else 0.0, 5),
+            "vf_loss": round(float(np.mean(vf_losses)) if vf_losses else 0.0, 5),
+            "entropy": round(float(np.mean(ent_vals)) if ent_vals else 0.0, 4),
+            "kl": round(float(np.mean(kl_vals)) if kl_vals else 0.0, 5),
+            "difficulty": round(env.difficulty, 3),
+            "reward_terms": {k: round(v, 5) for k, v in mean_terms.items()},
+        }
+        history.append(hist_entry)
+        if save_event is not None and save_event.is_set():
+            save_event.clear()
+            save_checkpoint(
+                run_dir / "manual_save.pt",
+                model,
+                obs_norm,
+                cfg,
+                env.reward_weights,
+                {"update": upd, "eval_sr": best_sr if best_sr >= 0 else 0.0, "difficulty": env.difficulty, "elapsed_s": elapsed},
+            )
+        if on_update is not None:
+            on_update(
+                {
+                    **hist_entry,
+                    "num_updates": num_updates,
+                    "target_steps": num_updates * T * N,
+                    "best_eval_sr": round(max(0.0, best_sr), 4),
+                    "run_dir": str(run_dir),
+                }
+            )
 
     elapsed = time.perf_counter() - t_start
     save_checkpoint(
