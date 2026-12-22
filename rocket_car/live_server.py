@@ -25,6 +25,9 @@ from .replay import serialize_world
 from .sim import RocketCarSim
 from .world import WorldGeometry
 
+# Numba's default `workqueue` threading layer is NOT threadsafe across concurrent Python threads.
+_NUMBA_LOCK = threading.Lock()
+
 
 def _compute_world_bounds(world: WorldGeometry) -> list[float]:
     bx_lo, bx_hi = -35.0, 35.0
@@ -224,7 +227,8 @@ async def run_server(
             else:
                 world = WorldGeometry.flat_platform() if arena == "flat" else WorldGeometry.standard_arena()
                 cfg = SimConfig(max_episode_steps=999999)
-            sim = RocketCarSim(num_cars=n_cars, world=world, config=cfg, seed=int(rng.integers(0, 1_000_000)), auto_reset=False)
+            with _NUMBA_LOCK:
+                sim = RocketCarSim(num_cars=n_cars, world=world, config=cfg, seed=int(rng.integers(0, 1_000_000)), auto_reset=False)
             bounds = _compute_world_bounds(world)
             gauntlet_wps = None
             gauntlet_idx = np.zeros(n_cars, dtype=np.int32)
@@ -254,7 +258,8 @@ async def run_server(
             if sim is None:
                 return
             state["manual_pole_active"] = False
-            sim.reset(seed=int(rng.integers(0, 1_000_000)))
+            with _NUMBA_LOCK:
+                sim.reset(seed=int(rng.integers(0, 1_000_000)))
             gwps = state["gauntlet_wps"]
             if gwps is not None:
                 state["gauntlet_idx"].fill(0)
@@ -314,7 +319,8 @@ async def run_server(
 
             # Send matching world init packet immediately so the 3D scene swaps to the trained level!
             world_preview, cfg_preview = LEVEL_SPECS[lvl].build_world(0.0)
-            tmp_sim = RocketCarSim(num_cars=50, world=world_preview, config=cfg_preview, seed=seed, auto_reset=False)
+            with _NUMBA_LOCK:
+                tmp_sim = RocketCarSim(num_cars=50, world=world_preview, config=cfg_preview, seed=seed, auto_reset=False)
             bounds = _compute_world_bounds(world_preview)
             state["bounds"] = bounds
             push_threadsafe(_make_init_packet(tmp_sim, "ai", lvl, 50, bounds))
@@ -578,7 +584,8 @@ async def run_server(
                             p_t = torch.from_numpy(sim.peri_lidar) if m.use_peri else None
                             act_t, _, _ = m.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
                             act_arr[:, :] = act_t.numpy()
-                    sim.step(act_arr)
+                    with _NUMBA_LOCK:
+                        sim.step(act_arr)
                     gwps = state["gauntlet_wps"]
                     if gwps is not None and not state["manual_pole_active"]:
                         changed = False
