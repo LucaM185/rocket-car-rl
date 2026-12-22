@@ -1170,7 +1170,7 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     any_hull = env.sim.hull_collision[:, 6]
     pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
     speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
-    hard_crash = ((any_hull > 0.5) & (speed_drop > 3.5)).astype(np.float32)
+    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
 
     # Negative reward whenever below platform deck height (y < 0) + upward recovery shaping!
     below_flag = (pos[:, 1] < -0.15).astype(np.float32)
@@ -1194,9 +1194,9 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Encourage straight driving while moving, without paralyzing takeoff/jumps/slalom hops
     r_straight = wt.get("w_straight", 0.03) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * non_stunt * 0.55
-    r_scrape = -wt.get("w_scrape", 0.10) * any_hull * non_stunt - 2.5 * roof_hit * non_stunt - 16.0 * belly_fail.astype(np.float32)
-    r_wall = -wt.get("w_wall_hit", 0.50) * wall_hit * non_stunt
-    r_crash = -wt.get("w_crash", 2.5) * (0.25 * speed_drop * any_hull + 1.6 * hard_crash) * non_stunt
+    r_scrape = -wt.get("w_scrape", 0.30) * any_hull * non_stunt - 4.0 * roof_hit * non_stunt - 16.0 * belly_fail.astype(np.float32)
+    r_wall = -wt.get("w_wall_hit", 1.50) * wall_hit * non_stunt
+    r_crash = -wt.get("w_crash", 6.0) * (0.30 * speed_drop * any_hull + 1.8 * hard_crash) * non_stunt
     # Anti-parking penalty so cars never stall politely behind a slalom divider!
     stalled = (speed < 1.8) & (~finished) & (~is_stunt_surface)
     r_stall = -0.06 * stalled.astype(np.float32)
@@ -1336,9 +1336,9 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_suction": WeightBound(0.0, 6.0, 2.5, "Suction engagement reward on wall/ceiling sections"),
             "w_flip": WeightBound(0.0, 4.0, 0.45, "Anti-tilt/flip penalty on non-stunt sections"),
             "w_straight": WeightBound(0.0, 0.3, 0.03, "Heading straightness reward while moving toward waypoint"),
-            "w_scrape": WeightBound(0.0, 1.0, 0.10, "Hull-scraping penalty on non-stunt sections"),
-            "w_wall_hit": WeightBound(0.0, 3.0, 0.50, "Per-step penalty for hitting any wall (F/B/L/R)"),
-            "w_crash": WeightBound(0.0, 10.0, 2.5, "High-speed wall/obstacle impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.30, "Hull-scraping penalty on non-stunt sections"),
+            "w_wall_hit": WeightBound(0.0, 5.0, 1.50, "Hard per-step penalty for hitting any wall (F/B/L/R)"),
+            "w_crash": WeightBound(0.0, 15.0, 6.0, "Hard high-speed wall/obstacle impact crash penalty"),
             "w_below": WeightBound(0.0, 2.0, 0.35, "Per-step negative reward for being below platform height"),
             "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal finish bonus"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
