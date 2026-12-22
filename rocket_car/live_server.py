@@ -57,6 +57,13 @@ async def run_server(
         action = np.zeros((1, ACT_DIM), dtype=np.float32)
         rng = np.random.default_rng()
         mode = "ai" if model is not None else "manual"
+        gauntlet_wps = None
+        gauntlet_idx = 0
+        if level == "level10_gauntlet":
+            from .levels import _get_gauntlet_course
+            gauntlet_wps = _get_gauntlet_course().waypoints
+            sim.car_goals[0, :] = np.array(gauntlet_wps[0].pos, dtype=np.float32)
+            sim.sync_pole_obs()
 
         await ws.send(
             json.dumps(
@@ -85,6 +92,10 @@ async def run_server(
                         action[0, :] = np.clip(np.array(arr, dtype=np.float32), -1.0, 1.0)
                     if data.get("reset"):
                         sim.reset()
+                        if gauntlet_wps:
+                            gauntlet_idx = 0
+                            sim.car_goals[0, :] = np.array(gauntlet_wps[0].pos, dtype=np.float32)
+                            sim.sync_pole_obs()
                     if data.get("ceiling_test"):
                         sim.reset()
                         sim.pos[0, :] = np.array([0.0, 7.45, 25.0], dtype=np.float32)
@@ -133,6 +144,13 @@ async def run_server(
                         action[0, :] = act_t.numpy()[0]
 
                 sim.step(action)
+                if gauntlet_wps is not None and gauntlet_idx < len(gauntlet_wps) - 1:
+                    wp = gauntlet_wps[gauntlet_idx]
+                    d_wp = float(np.linalg.norm(sim.pos[0] - np.array(wp.pos, dtype=np.float32)))
+                    if d_wp <= wp.radius:
+                        gauntlet_idx += 1
+                        sim.car_goals[0, :] = np.array(gauntlet_wps[gauntlet_idx].pos, dtype=np.float32)
+                        sim.sync_pole_obs()
                 pkt = {
                     "type": "state",
                     "pos": sim.pos[0].tolist(),

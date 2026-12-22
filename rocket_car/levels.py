@@ -54,6 +54,8 @@ class LevelState:
     post_reach_delay: np.ndarray = field(init=False)
     inverted_steps: np.ndarray = field(init=False)
     prev_vert_err: np.ndarray = field(init=False)
+    wp_idx: np.ndarray = field(init=False)
+    max_wp_idx: np.ndarray = field(init=False)
     # Optional dynamic box indices for overtake traffic
     traffic_t: float = 0.0
 
@@ -81,6 +83,8 @@ class LevelState:
         self.post_reach_delay = np.full(n, -1, dtype=np.int32)
         self.inverted_steps = np.zeros(n, dtype=np.int32)
         self.prev_vert_err = np.zeros(n, dtype=np.float32)
+        self.wp_idx = np.zeros(n, dtype=np.int32)
+        self.max_wp_idx = np.zeros(n, dtype=np.int32)
 
     def reset_mask(self, mask: np.ndarray, pos: np.ndarray, goal: np.ndarray) -> None:
         if not np.any(mask):
@@ -107,6 +111,8 @@ class LevelState:
         self.post_reach_delay[mask] = -1
         self.inverted_steps[mask] = 0
         self.prev_vert_err[mask] = 0.0
+        self.wp_idx[mask] = 0
+        self.max_wp_idx[mask] = 0
 
 
 def _body_up_y(quat: np.ndarray) -> np.ndarray:
@@ -209,6 +215,9 @@ class LevelEnv:
         self.state.reset_mask(all_mask, self.sim.pos, self.goal_np)
         self.state.traffic_t = 0.0
         self.cur_return.fill(0.0)
+        if self.level_name == "level10_gauntlet":
+            self._sync_gauntlet_waypoints(all_mask)
+            self.sim.sync_pole_obs()
         if self.level_name == "level9_pole_chase":
             if self.dynamic_pole:
                 self._randomize_poles(all_mask)
@@ -229,6 +238,26 @@ class LevelEnv:
                 self.state.prev_vert_err[:] = np.abs(self.sim.car_goals[:, 1] - self.sim.pos[:, 1]).astype(np.float32)
             self.sim.sync_pole_obs()
         return obs
+
+    def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
+        """Set each car's active target pole (sim.car_goals) to its current gauntlet waypoint."""
+        wps = _get_gauntlet_course().waypoints
+        if mask is None:
+            idxs = np.arange(self.num_cars)
+        else:
+            idxs = np.nonzero(mask)[0]
+        if idxs.size == 0:
+            return
+        max_i = len(wps) - 1
+        for idx in idxs:
+            wi = min(int(self.state.wp_idx[idx]), max_i)
+            wx, wy, wz = wps[wi].pos
+            self.sim.car_goals[idx, 0] = wx
+            self.sim.car_goals[idx, 1] = wy
+            self.sim.car_goals[idx, 2] = wz
+            self.state.prev_dist[idx] = float(np.linalg.norm(self.sim.pos[idx] - self.sim.car_goals[idx]))
+            self.state.prev_vert_err[idx] = abs(wy - float(self.sim.pos[idx, 1]))
+        self.sim.sync_pole_obs()
 
     def _randomize_poles(self, mask: np.ndarray) -> None:
         """Relocate poles across 3 floating islands of different heights (75%) and main floor (25%)."""
@@ -433,6 +462,9 @@ class LevelEnv:
         self.sim.obs[idxs, 43:50] = 0.0
 
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
+        if self.level_name == "level10_gauntlet":
+            self._sync_gauntlet_waypoints(mask)
+            self.sim.sync_pole_obs()
         if self.level_name == "level9_pole_chase":
             if self.dynamic_pole:
                 self._randomize_poles(mask)
@@ -977,6 +1009,113 @@ def _rew_level9(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_
     return rew, terms, success, fail
 
 
+# ---------------------------------------------------------------------------
+# Level 10: Procedural Multi-Step Gauntlet (walls, ceiling, hole, slalom, ramp, islands)
+# ---------------------------------------------------------------------------
+_CACHED_GAUNTLET_COURSE = None
+
+
+def _get_gauntlet_course():
+    """Return the active procedural gauntlet course (uses Gemma recipe if present, else showcase)."""
+    global _CACHED_GAUNTLET_COURSE
+    if _CACHED_GAUNTLET_COURSE is None:
+        from pathlib import Path
+        import json
+        from .procgen import build_procedural_map, showcase_gauntlet_recipe
+
+        gemma_path = Path("runs/gauntlet/gemma_recipes.json")
+        recipe = showcase_gauntlet_recipe()
+        name = "showcase_gauntlet"
+        if gemma_path.exists():
+            try:
+                recipes = json.loads(gemma_path.read_text(encoding="utf-8"))
+                if isinstance(recipes, list) and recipes and isinstance(recipes[0], list):
+                    recipe = recipes[0]
+                    name = "gemma_gauntlet"
+            except Exception:
+                pass
+        _CACHED_GAUNTLET_COURSE = build_procedural_map(recipe, name=name)
+    return _CACHED_GAUNTLET_COURSE
+
+
+def _build_level10(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    course = _get_gauntlet_course()
+    last_wp = course.waypoints[-1].pos
+    cfg = SimConfig(
+        spawn_pos=course.spawn_pos,
+        spawn_pos_noise=0.6,
+        spawn_yaw_noise=0.12,
+        goal_pos=last_wp,
+        goal_radius=3.8,
+        max_episode_steps=720,  # 24 s to traverse full multi-step course
+        fall_y_threshold=-10.0,
+    )
+    return course.world, cfg
+
+
+def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    course = _get_gauntlet_course()
+    wps = course.waypoints
+    n_wp = len(wps)
+    pos = env.sim.pos
+    goals = env.sim.car_goals
+    up_y = _body_up_y(env.sim.quat)
+    suc = env.sim.suction_strength
+
+    diff = goals - pos
+    dist = np.linalg.norm(diff, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0)
+    env.state.prev_dist = dist
+
+    vert_err = np.abs(goals[:, 1] - pos[:, 1]).astype(np.float32)
+    delta_vert = np.clip(env.state.prev_vert_err - vert_err, -2.0, 2.0)
+    env.state.prev_vert_err = vert_err
+
+    # Per-car waypoint radius & surface hint
+    wi = np.clip(env.state.wp_idx, 0, n_wp - 1)
+    radii = np.array([wp.radius for wp in wps], dtype=np.float32)[wi]
+    # Surface kind bitmasks: 0=floor/island, 1=air, 2=wall, 3=ceiling
+    kind_code = np.array([{"floor": 0, "island": 0, "air": 1, "wall": 2, "ceiling": 3}.get(wp.kind, 0) for wp in wps], dtype=np.int32)[wi]
+    is_stunt_surface = (kind_code == 2) | (kind_code == 3)
+    is_flat_surface = kind_code == 0
+
+    reached_wp = dist <= radii
+    finished = reached_wp & (env.state.wp_idx >= n_wp - 1) & (~fell_mask)
+    advance_mask = reached_wp & (env.state.wp_idx < n_wp - 1)
+
+    if np.any(advance_mask):
+        env.state.wp_idx[advance_mask] += 1
+        env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+        env._sync_gauntlet_waypoints(advance_mask)
+
+    # Suction bonus on wall/ceiling sections; anti-flip penalty only on flat floor/island sections!
+    r_prog = wt["w_progress"] * delta_dist
+    r_vert = 0.8 * delta_vert
+    r_stage = wt["w_stage"] * advance_mask.astype(np.float32)
+    r_suction = wt["w_suction"] * suc * is_stunt_surface.astype(np.float32) * 0.25
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.35 - up_y) * is_flat_surface.astype(np.float32) * 0.35
+    r_succ = wt["w_success"] * finished.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_vert + r_stage + r_suction + r_flip + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog,
+        "vert": r_vert,
+        "stage": r_stage,
+        "suction": r_suction,
+        "flip_pen": r_flip,
+        "success": r_succ,
+        "fall": r_fall,
+        "time": r_time,
+        "ctrl": r_ctrl,
+    }
+    fail = np.zeros_like(finished)
+    return rew, terms, finished, fail
+
+
 _STD_BOUNDS = {
     "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
     "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
@@ -1068,5 +1207,21 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         },
         build_world=_build_level9,
         compute_reward_and_success=_rew_level9,
+    ),
+    "level10_gauntlet": LevelSpec(
+        name="level10_gauntlet",
+        objective_text="Traverse the full procedural multi-step stunt course (slalom walls, jump gap, hole, suction wall, ceiling tunnel, curved ramp, elevated finish island).",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 1.5, "Delta-distance progress to active waypoint"),
+            "w_stage": WeightBound(5.0, 40.0, 20.0, "Bonus per waypoint reached"),
+            "w_suction": WeightBound(0.0, 6.0, 2.0, "Suction engagement reward on wall/ceiling sections"),
+            "w_flip": WeightBound(0.0, 4.0, 0.8, "Anti-flip penalty on flat floor/island sections"),
+            "w_success": WeightBound(20.0, 100.0, 60.0, "Terminal finish bonus"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.05, 0.005, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action cost"),
+        },
+        build_world=_build_level10,
+        compute_reward_and_success=_rew_level10,
     ),
 }
