@@ -5,12 +5,11 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { SMAAPass } from "three/examples/jsm/postprocessing/SMAAPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 
 import { CarFleetRenderer } from "./carModel";
 import { VIEWER_CONFIG } from "./config";
-import { DebuggerOverlay, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
+import { DebuggerOverlay, drawLidarCanvases, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
 import { SuctionRenderer } from "./effects/suction";
 import { ThrusterRenderer } from "./effects/thrusters";
 import { ManualFlightClient, type LiveInitPacket } from "./manualFlight";
@@ -44,7 +43,6 @@ class RocketCarViewer {
   private readonly controls: OrbitControls;
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
-  private readonly smaaPass: SMAAPass;
 
   private manifest: ReplayManifestEntry[] = [];
   private replay: LoadedReplay | null = null;
@@ -62,6 +60,7 @@ class RocketCarViewer {
   private frameFloat = 0;
   private simClock = 0;
   private lastPerfTime = performance.now();
+  private lastTelemetryTime = 0;
   private exportActive = false;
 
   private debugOpts: DebugOverlayState = {
@@ -114,13 +113,13 @@ class RocketCarViewer {
       document.body.classList.add("hide-hud");
     }
 
-    // Renderer
+    // Renderer (optimized: cap DPR at 1.25, no preserveDrawingBuffer overhead, 1024 shadow map)
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: "high-performance",
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = VIEWER_CONFIG.post.exposure;
@@ -148,7 +147,7 @@ class RocketCarViewer {
     const keyDir = new THREE.DirectionalLight(0xeef3ff, 0.78);
     keyDir.position.set(16, 26, -12);
     keyDir.castShadow = true;
-    keyDir.shadow.mapSize.set(2048, 2048);
+    keyDir.shadow.mapSize.set(1024, 1024);
     keyDir.shadow.camera.near = 2;
     keyDir.shadow.camera.far = 110;
     const sc = 40;
@@ -185,8 +184,8 @@ class RocketCarViewer {
     });
     this.controls.update();
 
-    // Post-processing: high-threshold UnrealBloomPass + SMAA + OutputPass
-    const size = new THREE.Vector2(window.innerWidth, window.innerHeight);
+    // Post-processing: half-resolution bloom + OutputPass (skips expensive full-screen SMAA pass)
+    const size = new THREE.Vector2(Math.max(1, Math.floor(window.innerWidth * 0.5)), Math.max(1, Math.floor(window.innerHeight * 0.5)));
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
@@ -196,11 +195,6 @@ class RocketCarViewer {
       VIEWER_CONFIG.post.bloomThreshold
     );
     this.composer.addPass(this.bloomPass);
-    this.smaaPass = new SMAAPass(
-      window.innerWidth * this.renderer.getPixelRatio(),
-      window.innerHeight * this.renderer.getPixelRatio()
-    );
-    this.composer.addPass(this.smaaPass);
     this.composer.addPass(new OutputPass());
 
     this.manualFlight = new ManualFlightClient(
@@ -770,11 +764,7 @@ class RocketCarViewer {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
-    this.bloomPass.resolution.set(w, h);
-    this.smaaPass.setSize(
-      w * this.renderer.getPixelRatio(),
-      h * this.renderer.getPixelRatio()
-    );
+    this.bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
   };
 
   private updateCamera(focusCar: CarState | null, time: number): void {
@@ -855,7 +845,13 @@ class RocketCarViewer {
     }
 
     if (this.debugOpts.enabled && focusCar) {
-      this.elTelemetryBody.innerHTML = formatTelemetryHTML(focusCar, dbgFrame);
+      const nowMs = performance.now();
+      // Throttle telemetry DOM updates to ~10 Hz (eliminates 50k DOM mutations/sec lag!)
+      if (nowMs - this.lastTelemetryTime >= 100) {
+        this.lastTelemetryTime = nowMs;
+        this.elTelemetryBody.innerHTML = formatTelemetryHTML(focusCar, dbgFrame);
+        drawLidarCanvases(this.elTelemetryBody, dbgFrame);
+      }
     }
 
     this.composer.render();
@@ -863,7 +859,7 @@ class RocketCarViewer {
 
   private animate = (): void => {
     requestAnimationFrame(this.animate);
-    if (this.exportActive) return;
+    if (this.exportActive || document.hidden) return;
 
     const now = performance.now();
     const dt = Math.min(0.1, (now - this.lastPerfTime) * 0.001);

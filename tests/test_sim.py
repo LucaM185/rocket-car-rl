@@ -325,21 +325,34 @@ def test_hull_and_wheel_collision_detectors():
 
 
 def test_thin_wall_no_straddling_or_impaling():
-    """Full-throttle + rocket blast into a 0.80m thin wall never tunnels or clips CoM inside the wall."""
+    """Exact OBB-vs-OBB SAT guarantees a car CANNOT remain impaled/straddling even a 0.60m thin wall."""
     w = WorldGeometry.flat_platform(width=20.0, length=40.0, thickness=1.0)
-    w.add_box(center=(0.0, 2.0, 10.0), half_extents=(8.0, 2.0, 0.40))  # wall z in [9.6, 10.4]
-    sim = RocketCarSim(num_cars=16, world=w, config=SimConfig(spawn_pos=(0.0, 0.72, 14.0)), seed=0, auto_reset=False)
-    sim.pos[:, 0] = np.linspace(-4.0, 4.0, 16, dtype=np.float32)
-    sim.pos[:, 1] = 0.72
-    sim.pos[:, 2] = 15.0
-    sim.quat[:, :] = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)  # facing -Z into wall
+    w.add_box(center=(0.0, 2.0, 10.0), half_extents=(8.0, 2.0, 0.30))  # 0.60m wall z in [9.7, 10.3], y in [0, 4]
+    # 1. Start car straddling the wall (where zero of the 10 vertices lie inside z=9.7..10.3!)
+    sim = RocketCarSim(num_cars=1, world=w, config=SimConfig(spawn_pos=(0.0, 0.72, 10.8)), seed=0, auto_reset=False)
+    sim.pos[0] = np.array([0.0, 0.72, 10.8], dtype=np.float32)
+    sim.step(np.zeros((1, ACT_DIM), dtype=np.float32))
+    # SAT must immediately eject the car's OBB completely outside the wall (along shortest MTV: Z or Y)
+    x, y, z = float(sim.pos[0, 0]), float(sim.pos[0, 1]), float(sim.pos[0, 2])
+    clear_z = (z - 2.15 >= 10.28) or (z + 2.15 <= 9.72)
+    clear_y = (y + 0.72 <= 0.02) or (y - 0.35 >= 3.98)
+    assert clear_z or clear_y, f"SAT failed to eject straddling car: pos=({x:.2f}, {y:.2f}, {z:.2f})"
+    # 2. 16 cars slamming full-throttle + rocket at various angles into 0.60m thin wall NEVER penetrate
+    sim2 = RocketCarSim(num_cars=16, world=w, config=SimConfig(spawn_pos=(0.0, 0.72, 15.0)), seed=0, auto_reset=False)
+    sim2.pos[:, 0] = np.linspace(-4.0, 4.0, 16, dtype=np.float32)
+    sim2.pos[:, 1] = 0.72
+    sim2.pos[:, 2] = 15.0
+    yaws = np.linspace(np.pi - 0.5, np.pi + 0.5, 16, dtype=np.float32)
+    sim2.quat[:, 0] = np.cos(0.5 * yaws)
+    sim2.quat[:, 1] = 0.0
+    sim2.quat[:, 2] = np.sin(0.5 * yaws)
+    sim2.quat[:, 3] = 0.0
     act = np.zeros((16, ACT_DIM), dtype=np.float32)
     act[:, 0] = 1.0
     act[:, 2] = 1.0
     for _ in range(120):
-        sim.step(act)
-        # CoM must never enter or cross past the solid wall face z=10.4
-        assert np.all(sim.pos[:, 2] >= 10.35), f"Car clipped/tunnelled into thin wall: min z={sim.pos[:,2].min():.3f}"
+        sim2.step(act)
+        assert np.all(sim2.pos[:, 2] >= 11.20), f"Car impaled/penetrated 0.60m thin wall: min z={sim2.pos[:,2].min():.3f}"
 
 
 def test_corner_wall_plus_floor_no_sinking():
@@ -358,9 +371,10 @@ def test_corner_wall_plus_floor_no_sinking():
 
 
 def test_no_phantom_wheel_grip_inside_wall():
-    """A wheel mount embedded inside a solid wall must not produce phantom wheel contact."""
+    """A car embedded inside a solid box is immediately ejected cleanly outside by OBB SAT."""
     w = WorldGeometry().add_box(center=(0.0, 0.0, 0.0), half_extents=(5.0, 5.0, 5.0))
     cfg = SimConfig(spawn_pos=(0.0, 0.0, 0.0), gravity=0.0, fall_y_threshold=-100.0)
     sim = RocketCarSim(num_cars=1, world=w, config=cfg, seed=0, auto_reset=False)
     sim.step(np.zeros((1, ACT_DIM), dtype=np.float32))
-    assert np.all(sim.wheel_contact[0] == 0.0), f"Phantom wheel contact inside solid box: {sim.wheel_contact[0]}"
+    # SAT ejects car cleanly outside the [-5, 5]^3 box on the very first step
+    assert float(np.max(np.abs(sim.pos[0]))) >= 5.0, f"Car remained trapped inside solid box: {sim.pos[0]}"

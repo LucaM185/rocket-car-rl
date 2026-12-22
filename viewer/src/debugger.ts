@@ -221,36 +221,8 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
       ? terms.map(([k, v]) => `<div class="term"><span>${k}</span><span>${v.toFixed(3)}</span></div>`).join("")
       : `<div class="term muted"><span>no per-term breakdown</span><span></span></div>`;
 
-  const lidarHtml = (() => {
-    const l = dbg?.lidar;
-    if (!l || l.length < 256) return "";
-    let cells = "";
-    for (let i = 0; i < 256; i++) {
-      const d = Math.max(0, Math.min(1, l[i]));
-      // Close = bright cyan/white, mid = blue, far/clear = deep slate
-      const hit = 1 - d;
-      const r = Math.round(14 + hit * hit * 210);
-      const g = Math.round(22 + hit * 215);
-      const b = Math.round(36 + hit * 219);
-      cells += `<i style="background:rgb(${r},${g},${b})"></i>`;
-    }
-    return `<div class="tel-section"><label>Fovea Lidar 16×16 (40° +10°↑ 120m)</label><div class="lidar-grid">${cells}</div></div>`;
-  })();
-
-  const periHtml = (() => {
-    const p = dbg?.peri_lidar;
-    if (!p || p.length < 576) return "";
-    let cells = "";
-    for (let i = 0; i < 576; i++) {
-      const d = Math.max(0, Math.min(1, p[i]));
-      const hit = 1 - d;
-      const r = Math.round(12 + hit * hit * 185);
-      const g = Math.round(20 + hit * 195);
-      const b = Math.round(34 + hit * 220);
-      cells += `<i style="background:rgb(${r},${g},${b})"></i>`;
-    }
-    return `<div class="tel-section"><label>Peripheral 360° 48×12 (~1/3 res, 40m)</label><div class="peri-grid">${cells}</div></div>`;
-  })();
+  const hasLidar = Boolean(dbg?.lidar && dbg.lidar.length >= 256);
+  const hasPeri = Boolean(dbg?.peri_lidar && dbg.peri_lidar.length >= 576);
 
   return `
     <div class="tel-grid">
@@ -261,10 +233,49 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
     </div>
     <div class="tel-section"><label>Wheel Contact</label><div class="wc-row">${wcDots}</div></div>
     <div class="tel-section"><label>Hull Collision (excl. wheels)</label><div class="wc-row hc-row">${hcDots}</div></div>
-    ${lidarHtml}
-    ${periHtml}
+    ${hasLidar ? `<div class="tel-section"><label>Fovea Lidar 16×16 (40° +10°↑ 120m)</label><canvas id="cv-fovea" width="16" height="16" style="width:128px;height:128px;image-rendering:pixelated;border-radius:4px;border:1px solid rgba(255,255,255,0.12);background:#0a0e16;"></canvas></div>` : ""}
+    ${hasPeri ? `<div class="tel-section"><label>Peripheral 360° 48×12 (~1/3 res, 40m)</label><canvas id="cv-peri" width="48" height="12" style="width:100%;height:54px;image-rendering:pixelated;border-radius:4px;border:1px solid rgba(255,255,255,0.12);background:#0a0e16;"></canvas></div>` : ""}
     <div class="tel-section"><label>Thrusters</label>${thrBars}</div>
     <div class="tel-section"><label>Action [9]</label><code class="act-code">${actStr}</code></div>
     <div class="tel-section"><label>Reward Terms</label>${termsHtml}</div>
   `;
+}
+
+export function drawLidarCanvases(root: HTMLElement, dbg: DebugFrame | undefined): void {
+  const l = dbg?.lidar;
+  if (l && l.length >= 256) {
+    const cv = root.querySelector<HTMLCanvasElement>("#cv-fovea");
+    const ctx = cv?.getContext("2d");
+    if (ctx) {
+      const img = ctx.createImageData(16, 16);
+      const d = img.data;
+      for (let i = 0; i < 256; i++) {
+        const hit = 1 - Math.max(0, Math.min(1, l[i]));
+        const p = i * 4;
+        d[p] = Math.round(14 + hit * hit * 210);
+        d[p + 1] = Math.round(22 + hit * 215);
+        d[p + 2] = Math.round(36 + hit * 219);
+        d[p + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+  }
+  const peri = dbg?.peri_lidar;
+  if (peri && peri.length >= 576) {
+    const cv = root.querySelector<HTMLCanvasElement>("#cv-peri");
+    const ctx = cv?.getContext("2d");
+    if (ctx) {
+      const img = ctx.createImageData(48, 12);
+      const d = img.data;
+      for (let i = 0; i < 576; i++) {
+        const hit = 1 - Math.max(0, Math.min(1, peri[i]));
+        const p = i * 4;
+        d[p] = Math.round(12 + hit * hit * 185);
+        d[p + 1] = Math.round(20 + hit * 195);
+        d[p + 2] = Math.round(34 + hit * 220);
+        d[p + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+  }
 }

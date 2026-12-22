@@ -1159,7 +1159,13 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     h_dist = np.hypot(diff[:, 0], diff[:, 2]).astype(np.float32) + 1e-4
     align = np.clip((fwd_x * diff[:, 0] + fwd_z * diff[:, 2]) / h_dist, -1.0, 1.0).astype(np.float32)
 
-    # Hull collisions: penalize roof (TOP) slams, gentle hull scraping, AND high-speed impact crashes!
+    # Hull collisions: penalize roof (TOP) slams, ANY wall hit (F/B/L/R), gentle hull scraping, AND high-speed impact crashes!
+    wall_hit = np.maximum.reduce([
+        env.sim.hull_collision[:, 0],  # front
+        env.sim.hull_collision[:, 1],  # back
+        env.sim.hull_collision[:, 2],  # left
+        env.sim.hull_collision[:, 3],  # right
+    ])
     roof_hit = env.sim.hull_collision[:, 4]
     any_hull = env.sim.hull_collision[:, 6]
     pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
@@ -1189,6 +1195,7 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_straight = wt.get("w_straight", 0.03) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * non_stunt * 0.55
     r_scrape = -wt.get("w_scrape", 0.10) * any_hull * non_stunt - 2.5 * roof_hit * non_stunt - 16.0 * belly_fail.astype(np.float32)
+    r_wall = -wt.get("w_wall_hit", 0.50) * wall_hit * non_stunt
     r_crash = -wt.get("w_crash", 2.5) * (0.25 * speed_drop * any_hull + 1.6 * hard_crash) * non_stunt
     # Anti-parking penalty so cars never stall politely behind a slalom divider!
     stalled = (speed < 1.8) & (~finished) & (~is_stunt_surface)
@@ -1204,7 +1211,7 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_wall + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
@@ -1213,6 +1220,7 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         "straight": r_straight,
         "flip_pen": r_flip,
         "scrape_pen": r_scrape,
+        "wall_pen": r_wall,
         "crash_pen": r_crash,
         "stall_pen": r_stall,
         "lift": r_lift,
@@ -1329,6 +1337,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_flip": WeightBound(0.0, 4.0, 0.45, "Anti-tilt/flip penalty on non-stunt sections"),
             "w_straight": WeightBound(0.0, 0.3, 0.03, "Heading straightness reward while moving toward waypoint"),
             "w_scrape": WeightBound(0.0, 1.0, 0.10, "Hull-scraping penalty on non-stunt sections"),
+            "w_wall_hit": WeightBound(0.0, 3.0, 0.50, "Per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 10.0, 2.5, "High-speed wall/obstacle impact crash penalty"),
             "w_below": WeightBound(0.0, 2.0, 0.35, "Per-step negative reward for being below platform height"),
             "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal finish bonus"),

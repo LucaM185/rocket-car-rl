@@ -37,6 +37,12 @@ F_TIME_PEN = np.float32(0.005)
 F_VEL_BRAKE = np.float32(0.5)
 F_CAR_R = np.float32(2.65)
 F_COL_THRESH = np.float32(0.35)
+F_OBB_HX = np.float32(0.96)
+F_OBB_HY = np.float32(0.535)
+F_OBB_HZ = np.float32(2.15)
+F_OBB_CY = np.float32(0.185)
+F_SAT_EPS = np.float32(1e-5)
+F_SAT_PAD = np.float32(0.002)
 
 
 @njit(fastmath=FASTMATH, cache=True, inline="always")
@@ -555,6 +561,256 @@ def _point_world_penetration(
             bnz = b20 * lnx + b21 * lny + b22 * lnz
 
     return best_pen, bnx, bny, bnz
+
+
+@njit(fastmath=FASTMATH, cache=True)
+def _car_obb_vs_box_sat(
+    cx, cy, cz,
+    a00, a01, a02, a10, a11, a12, a20, a21, a22,
+    bx, by, bz, bhx, bhy, bhz, brot,
+):
+    """Exact 3D OBB-vs-OBB Separating Axis Theorem (15 axes) for solid car body vs world box.
+
+    Returns (penetration > 0, nx, ny, nz) where normal points from box -> car (push direction).
+    Zero hollow gaps: a thin wall of ANY thickness can never slip between vertices or impale the car.
+    """
+    b00 = brot[0]
+    b01 = brot[1]
+    b02 = brot[2]
+    b10 = brot[3]
+    b11 = brot[4]
+    b12 = brot[5]
+    b20 = brot[6]
+    b21 = brot[7]
+    b22 = brot[8]
+
+    # Vector from box center to car OBB center in world frame
+    tx = cx - bx
+    ty = cy - by
+    tz = cz - bz
+
+    # Transform t into car frame A
+    ta0 = a00 * tx + a10 * ty + a20 * tz
+    ta1 = a01 * tx + a11 * ty + a21 * tz
+    ta2 = a02 * tx + a12 * ty + a22 * tz
+
+    # R_ij = A_i . B_j
+    r00 = a00 * b00 + a10 * b10 + a20 * b20
+    r01 = a00 * b01 + a10 * b11 + a20 * b21
+    r02 = a00 * b02 + a10 * b12 + a20 * b22
+    r10 = a01 * b00 + a11 * b10 + a21 * b20
+    r11 = a01 * b01 + a11 * b11 + a21 * b21
+    r12 = a01 * b02 + a11 * b12 + a21 * b22
+    r20 = a02 * b00 + a12 * b10 + a22 * b20
+    r21 = a02 * b01 + a12 * b11 + a22 * b21
+    r22 = a02 * b02 + a12 * b12 + a22 * b22
+
+    ar00 = np.abs(r00) + F_SAT_EPS
+    ar01 = np.abs(r01) + F_SAT_EPS
+    ar02 = np.abs(r02) + F_SAT_EPS
+    ar10 = np.abs(r10) + F_SAT_EPS
+    ar11 = np.abs(r11) + F_SAT_EPS
+    ar12 = np.abs(r12) + F_SAT_EPS
+    ar20 = np.abs(r20) + F_SAT_EPS
+    ar21 = np.abs(r21) + F_SAT_EPS
+    ar22 = np.abs(r22) + F_SAT_EPS
+
+    ahx = F_OBB_HX
+    ahy = F_OBB_HY
+    ahz = F_OBB_HZ
+
+    min_pen = BIG
+    nx = F0
+    ny = F0
+    nz = F0
+
+    # --- 3 axes of A (car local X, Y, Z) ---
+    # A0
+    ra = ahx
+    rb = bhx * ar00 + bhy * ar01 + bhz * ar02
+    ov = ra + rb - np.abs(ta0)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if ta0 >= F0 else -F1
+        nx = a00 * s
+        ny = a10 * s
+        nz = a20 * s
+
+    # A1
+    ra = ahy
+    rb = bhx * ar10 + bhy * ar11 + bhz * ar12
+    ov = ra + rb - np.abs(ta1)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if ta1 >= F0 else -F1
+        nx = a01 * s
+        ny = a11 * s
+        nz = a21 * s
+
+    # A2
+    ra = ahz
+    rb = bhx * ar20 + bhy * ar21 + bhz * ar22
+    ov = ra + rb - np.abs(ta2)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if ta2 >= F0 else -F1
+        nx = a02 * s
+        ny = a12 * s
+        nz = a22 * s
+
+    # --- 3 axes of B (box local X, Y, Z) ---
+    tb0 = b00 * tx + b10 * ty + b20 * tz
+    ra = ahx * ar00 + ahy * ar10 + ahz * ar20
+    ov = ra + bhx - np.abs(tb0)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if tb0 >= F0 else -F1
+        nx = b00 * s
+        ny = b10 * s
+        nz = b20 * s
+
+    tb1 = b01 * tx + b11 * ty + b21 * tz
+    ra = ahx * ar01 + ahy * ar11 + ahz * ar21
+    ov = ra + bhy - np.abs(tb1)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if tb1 >= F0 else -F1
+        nx = b01 * s
+        ny = b11 * s
+        nz = b21 * s
+
+    tb2 = b02 * tx + b12 * ty + b22 * tz
+    ra = ahx * ar02 + ahy * ar12 + ahz * ar22
+    ov = ra + bhz - np.abs(tb2)
+    if ov <= F0:
+        return F0, F0, F0, F0
+    if ov < min_pen:
+        min_pen = ov
+        s = F1 if tb2 >= F0 else -F1
+        nx = b02 * s
+        ny = b12 * s
+        nz = b22 * s
+
+    # --- 9 cross-product axes A_i x B_j (needed for angled edge-vs-edge contacts) ---
+    # A0 x B0..B2
+    for j in range(3):
+        if j == 0:
+            rj0, rj1, rj2 = r00, r10, r20
+            arj0, arj1, arj2 = ar00, ar10, ar20
+            bjx, bjy, bjz = b00, b10, b20
+            rb = bhy * ar02 + bhz * ar01
+        elif j == 1:
+            rj0, rj1, rj2 = r01, r11, r21
+            arj0, arj1, arj2 = ar01, ar11, ar21
+            bjx, bjy, bjz = b01, b11, b21
+            rb = bhx * ar02 + bhz * ar00
+        else:
+            rj0, rj1, rj2 = r02, r12, r22
+            arj0, arj1, arj2 = ar02, ar12, ar22
+            bjx, bjy, bjz = b02, b12, b22
+            rb = bhx * ar01 + bhy * ar00
+        ra = ahy * arj2 + ahz * arj1
+        dist = ta2 * rj1 - ta1 * rj2
+        ov = ra + rb - np.abs(dist)
+        if ov <= F0:
+            return F0, F0, F0, F0
+        lx = a10 * bjz - a20 * bjy
+        ly = a20 * bjx - a00 * bjz
+        lz = a00 * bjy - a10 * bjx
+        l2 = lx * lx + ly * ly + lz * lz
+        if l2 > F_SAT_EPS:
+            inv_l = F1 / np.sqrt(l2)
+            pen_n = ov * inv_l
+            if pen_n < min_pen:
+                min_pen = pen_n
+                s = F1 if (tx * lx + ty * ly + tz * lz) >= F0 else -F1
+                nx = lx * inv_l * s
+                ny = ly * inv_l * s
+                nz = lz * inv_l * s
+
+    # A1 x B0..B2
+    for j in range(3):
+        if j == 0:
+            rj0, rj1, rj2 = r00, r10, r20
+            arj0, arj1, arj2 = ar00, ar10, ar20
+            bjx, bjy, bjz = b00, b10, b20
+            rb = bhy * ar12 + bhz * ar11
+        elif j == 1:
+            rj0, rj1, rj2 = r01, r11, r21
+            arj0, arj1, arj2 = ar01, ar11, ar21
+            bjx, bjy, bjz = b01, b11, b21
+            rb = bhx * ar12 + bhz * ar10
+        else:
+            rj0, rj1, rj2 = r02, r12, r22
+            arj0, arj1, arj2 = ar02, ar12, ar22
+            bjx, bjy, bjz = b02, b12, b22
+            rb = bhx * ar11 + bhy * ar10
+        ra = ahx * arj2 + ahz * arj0
+        dist = ta0 * rj2 - ta2 * rj0
+        ov = ra + rb - np.abs(dist)
+        if ov <= F0:
+            return F0, F0, F0, F0
+        lx = a11 * bjz - a21 * bjy
+        ly = a21 * bjx - a01 * bjz
+        lz = a01 * bjy - a11 * bjx
+        l2 = lx * lx + ly * ly + lz * lz
+        if l2 > F_SAT_EPS:
+            inv_l = F1 / np.sqrt(l2)
+            pen_n = ov * inv_l
+            if pen_n < min_pen:
+                min_pen = pen_n
+                s = F1 if (tx * lx + ty * ly + tz * lz) >= F0 else -F1
+                nx = lx * inv_l * s
+                ny = ly * inv_l * s
+                nz = lz * inv_l * s
+
+    # A2 x B0..B2
+    for j in range(3):
+        if j == 0:
+            rj0, rj1, rj2 = r00, r10, r20
+            arj0, arj1, arj2 = ar00, ar10, ar20
+            bjx, bjy, bjz = b00, b10, b20
+            rb = bhy * ar22 + bhz * ar21
+        elif j == 1:
+            rj0, rj1, rj2 = r01, r11, r21
+            arj0, arj1, arj2 = ar01, ar11, ar21
+            bjx, bjy, bjz = b01, b11, b21
+            rb = bhx * ar22 + bhz * ar20
+        else:
+            rj0, rj1, rj2 = r02, r12, r22
+            arj0, arj1, arj2 = ar02, ar12, ar22
+            bjx, bjy, bjz = b02, b12, b22
+            rb = bhx * ar21 + bhy * ar20
+        ra = ahx * arj1 + ahy * arj0
+        dist = ta1 * rj0 - ta0 * rj1
+        ov = ra + rb - np.abs(dist)
+        if ov <= F0:
+            return F0, F0, F0, F0
+        lx = a12 * bjz - a22 * bjy
+        ly = a22 * bjx - a02 * bjz
+        lz = a02 * bjy - a12 * bjx
+        l2 = lx * lx + ly * ly + lz * lz
+        if l2 > F_SAT_EPS:
+            inv_l = F1 / np.sqrt(l2)
+            pen_n = ov * inv_l
+            if pen_n < min_pen:
+                min_pen = pen_n
+                s = F1 if (tx * lx + ty * ly + tz * lz) >= F0 else -F1
+                nx = lx * inv_l * s
+                ny = ly * inv_l * s
+                nz = lz * inv_l * s
+
+    return min_pen, nx, ny, nz
 
 
 @njit(fastmath=FASTMATH, cache=True)
@@ -1395,6 +1651,57 @@ def step_kernel(
                 px = px + corr_x * inv_hits
                 py = py + corr_y * inv_hits
                 pz = pz + corr_z * inv_hits
+
+            # --- Exact solid Car-OBB vs World-Box SAT (eliminates ALL thin-wall straddling & impaling!) ---
+            if has_hull_cand and n_box > 0:
+                for m in range(n_box):
+                    ocx = px + r01 * F_OBB_CY
+                    ocy = py + r11 * F_OBB_CY
+                    ocz = pz + r21 * F_OBB_CY
+                    dx_b = ocx - box_center[m, 0]
+                    dy_b = ocy - box_center[m, 1]
+                    dz_b = ocz - box_center[m, 2]
+                    # Fast sphere cull against box
+                    r_b = F_CAR_R + box_half[m, 0] + box_half[m, 1] + box_half[m, 2]
+                    if dx_b * dx_b + dy_b * dy_b + dz_b * dz_b > r_b * r_b:
+                        continue
+                    spen, snx, sny, snz = _car_obb_vs_box_sat(
+                        ocx, ocy, ocz,
+                        r00, r01, r02, r10, r11, r12, r20, r21, r22,
+                        box_center[m, 0], box_center[m, 1], box_center[m, 2],
+                        box_half[m, 0], box_half[m, 1], box_half[m, 2],
+                        box_rot[m],
+                    )
+                    if spen > hull_slop:
+                        # Immediate solid MTV separation so car can NEVER straddle or pass through a wall
+                        push = spen - hull_slop + F_SAT_PAD
+                        px = px + snx * push
+                        py = py + sny * push
+                        pz = pz + snz * push
+                        # Update collision sensors in body frame
+                        snbx = r00 * snx + r10 * sny + r20 * snz
+                        snby = r01 * snx + r11 * sny + r21 * snz
+                        snbz = r02 * snx + r12 * sny + r22 * snz
+                        c_any = F1
+                        if snbz < -F_COL_THRESH:
+                            c_front = F1
+                        if snbz > F_COL_THRESH:
+                            c_back = F1
+                        if snbx < -F_COL_THRESH:
+                            c_left = F1
+                        if snbx > F_COL_THRESH:
+                            c_right = F1
+                        if snby < -F_COL_THRESH:
+                            c_top = F1
+                        if snby > F_COL_THRESH:
+                            c_bot = F1
+                        # Cancel inward velocity along MTV normal
+                        svn = vx * snx + vy * sny + vz * snz
+                        if svn < F0:
+                            e_s = hull_rest if svn < F_REST_VN else F0
+                            vx = vx - (F1 + e_s) * svn * snx
+                            vy = vy - (F1 + e_s) * svn * sny
+                            vz = vz - (F1 + e_s) * svn * snz
 
         # ---- End of substeps: check termination / truncation / NaN ----
         sc = step_count[i] + np.int32(1)
