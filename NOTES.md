@@ -179,3 +179,10 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - `v3_best (u10)`: `FINISH = 61/64 (95.3%)` · `peak_wp = 13.00/13` · `wall_ticks = 3,195` · `crashes = 467` · `up_y = 0.855` · `below = 0.00%` · recovery: `12/32 (37.5%)`
     - **`v3_final (u60)`:** **`FINISH = 62/64 (96.9%)`** · `peak_wp = 12.94/13` · **`wall_ticks = 2,022 (-49.3%!)`** · **`crashes = 391 (-18.5%)`** · **`up_y = 0.883`** · `below = 0.00%` · **under-platform recovery: `23/32 (71.9%)` (+5.75× over `v2` on SAT!)**
   - Live 50-car 3D Playground swapped onto `runs/level10_gauntlet_master_v3/final.pt`.
+- **`runs/level10_gauntlet_master_v4` (`eedc3b5`, resumed from `master_v3/final.pt` with hard collision penalties `w_wall_hit = 1.50, w_crash = 6.0 [speed_drop > 2.5 m/s], w_scrape = 0.30, roof_hit = -4.0`, MPS, `+3.93M` steps / `60` upd, `lr=1e-4`, `15m5s`, `4,515 sps`):**
+  - **128-car fixed eval SR:** **`99.2%`** (`upd 50/60`, 127/128 — all-time record).
+  - **64-car deterministic eval from `WP 0` (exact OBB SAT physics):**
+    - `v3_before`: `FINISH = 62/64 (96.9%)` · `peak_wp = 12.94/13` · `wall_ticks = 2,022` · `crashes = 457` · `up_y = 0.883` · `below = 0.00%` · recovery: `23/32 (71.9%)`
+    - **`v4_best (u50)`:** **`FINISH = 63/64 (98.4%)`** · **`peak_wp = 13.00/13`** · **`wall_ticks = 1,638 (-19.0% vs v3, -59.0% vs v2)`** · **`crashes = 409 (-10.5%)`** · `up_y = 0.881` · `below = 0.00%` · **under-platform recovery: `32/32 (100.0%!)`**
+    - `v4_final (u60)`: `FINISH = 63/64 (98.4%)` · `peak_wp = 13.00/13` · `wall_ticks = 3,098` · `crashes = 389` · `up_y = 0.902` · `below = 0.00%` · recovery: `31/32 (96.9%)`
+  - Live 50-car 3D Playground swapped onto `runs/level10_gauntlet_master_v4/best.pt` (with waypoint-routed manual pole clicks, stuck/fallen watchdog, offloaded `sim_loop`, WS keepalive fix, and auto-reconnect `3e4327d`/`95e19f3`).
