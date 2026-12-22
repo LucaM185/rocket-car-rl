@@ -86,14 +86,14 @@ def make_curved_demo() -> None:
     # For theta = pi -> (y=-12, z=0) -> world (0, 0, 50).
     # For theta = 0.5*pi -> (y=0, z=+12) -> world (0, 12, 62).
     world.add_arc(
-        center=(0.0, 12.2, 50.0),
+        center=(0.0, 11.8, 50.0),
         radius=12.0,
         width=10.0,
         thickness=0.4,
         theta_min=0.45 * math.pi,
         theta_max=math.pi,
     )
-    cfg = SimConfig(spawn_pos=(0.0, 0.72, 32.0), goal_pos=(0.0, 12.2, 62.0), fall_y_threshold=-50.0)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 32.0), goal_pos=(0.0, 11.8, 62.0), fall_y_threshold=-50.0)
     sim = RocketCarSim(num_cars=1, world=world, config=cfg, seed=3, auto_reset=False)
     rec = ReplayRecorder(sim, max_cars=1, caption="Demo: Curved track ramp", training_time_s=0.0, level_name="curved_track")
     actions = np.zeros((1, ACT_DIM), dtype=np.float32)

@@ -1,0 +1,701 @@
+import "./style.css";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { SMAAPass } from "three/examples/jsm/postprocessing/SMAAPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+
+import { CarFleetRenderer } from "./carModel";
+import { VIEWER_CONFIG } from "./config";
+import { DebuggerOverlay, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
+import { SuctionRenderer } from "./effects/suction";
+import { ThrusterRenderer } from "./effects/thrusters";
+import { ManualFlightClient } from "./manualFlight";
+import { createEmptyCarState, loadManifest, loadReplay, sampleCarState } from "./replay";
+import type {
+  CameraMode,
+  CarCountMode,
+  CarState,
+  LoadedReplay,
+  ReplayManifestEntry,
+} from "./types";
+import { buildWorldVisuals, type WorldVisuals } from "./world";
+
+declare global {
+  interface Window {
+    __viewerReady?: boolean;
+    __setCamera?: (pos: [number, number, number], target: [number, number, number]) => void;
+    __setFrame?: (frame: number) => void;
+    __renderOnce?: () => void;
+    __viewerError?: string;
+  }
+}
+
+class RocketCarViewer {
+  private readonly container: HTMLElement;
+  private readonly hudRoot: HTMLElement;
+
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly controls: OrbitControls;
+  private readonly composer: EffectComposer;
+  private readonly bloomPass: UnrealBloomPass;
+  private readonly smaaPass: SMAAPass;
+
+  private manifest: ReplayManifestEntry[] = [];
+  private replay: LoadedReplay | null = null;
+  private worldVisuals: WorldVisuals | null = null;
+  private carFleet: CarFleetRenderer | null = null;
+  private thrusters: ThrusterRenderer | null = null;
+  private suction: SuctionRenderer | null = null;
+  private debuggerOverlay: DebuggerOverlay | null = null;
+
+  private carStates: CarState[] = [];
+  private cameraMode: CameraMode = "orbit";
+  private carCountMode: CarCountMode = "all";
+  private playing = true;
+  private playbackSpeed = 1.0;
+  private frameFloat = 0;
+  private simClock = 0;
+  private lastPerfTime = performance.now();
+  private exportActive = false;
+
+  private debugOpts: DebugOverlayState = {
+    enabled: false,
+    rays: true,
+    contacts: true,
+    suction: true,
+    velocity: true,
+    goal: true,
+  };
+
+  private manualFlightMode = false;
+  private manualFlight: ManualFlightClient;
+
+  // UI refs
+  private elReplaySelect!: HTMLSelectElement;
+  private elCaption!: HTMLElement;
+  private elTrainTime!: HTMLElement;
+  private elPlayBtn!: HTMLButtonElement;
+  private elScrub!: HTMLInputElement;
+  private elFrameReadout!: HTMLElement;
+  private elTelemetryPanel!: HTMLElement;
+  private elTelemetryBody!: HTMLElement;
+  private elFlightBtn!: HTMLButtonElement;
+  private elFlightStatus!: HTMLElement;
+
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly tmpCarPos = new THREE.Vector3();
+  private readonly tmpCarQuat = new THREE.Quaternion();
+  private readonly tmpFollowTarget = new THREE.Vector3();
+  private readonly tmpFollowCam = new THREE.Vector3();
+  private readonly query = new URLSearchParams(window.location.search);
+
+  constructor() {
+    this.container = document.getElementById("canvas-wrap")!;
+    this.hudRoot = document.getElementById("hud-root")!;
+
+    if (this.query.get("hud") === "0") {
+      document.body.classList.add("hide-hud");
+    }
+
+    // Renderer
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: true,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = VIEWER_CONFIG.post.exposure;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.container.appendChild(this.renderer.domElement);
+
+    // Scene (pitch-dark void, no skybox, no horizon)
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(VIEWER_CONFIG.voidColor);
+
+    // Subtle studio reflections via RoomEnvironment for clearcoat car paint
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    this.scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
+    // Keep env reflections subtle so matte dark slabs stay dark, void stays pitch black, and white paint never blooms
+    this.scene.environmentIntensity = 0.28;
+    roomEnv.dispose();
+    pmrem.dispose();
+
+    // Base lighting (kept restrained so corner light pools dominate and white clearcoat never blows out)
+    const hemi = new THREE.HemisphereLight(0xaec2e6, 0x0a0d14, 0.22);
+    this.scene.add(hemi);
+
+    const keyDir = new THREE.DirectionalLight(0xeef3ff, 0.78);
+    keyDir.position.set(16, 26, -12);
+    keyDir.castShadow = true;
+    keyDir.shadow.mapSize.set(2048, 2048);
+    keyDir.shadow.camera.near = 2;
+    keyDir.shadow.camera.far = 110;
+    const sc = 40;
+    keyDir.shadow.camera.left = -sc;
+    keyDir.shadow.camera.right = sc;
+    keyDir.shadow.camera.top = sc;
+    keyDir.shadow.camera.bottom = -sc;
+    keyDir.shadow.bias = -0.0005;
+    keyDir.shadow.normalBias = 0.04;
+    this.scene.add(keyDir);
+
+    const rimDir = new THREE.DirectionalLight(0x88a8dc, 0.36);
+    rimDir.position.set(-18, 10, 48);
+    this.scene.add(rimDir);
+
+    // Camera + OrbitControls
+    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 450);
+    this.camera.position.set(-22, 16, -24);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.07;
+    this.controls.target.set(0, 1.0, 14);
+    this.controls.update();
+
+    // Post-processing: high-threshold UnrealBloomPass + SMAA + OutputPass
+    const size = new THREE.Vector2(window.innerWidth, window.innerHeight);
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.bloomPass = new UnrealBloomPass(
+      size,
+      VIEWER_CONFIG.post.bloomStrength,
+      VIEWER_CONFIG.post.bloomRadius,
+      VIEWER_CONFIG.post.bloomThreshold
+    );
+    this.composer.addPass(this.bloomPass);
+    this.smaaPass = new SMAAPass(
+      window.innerWidth * this.renderer.getPixelRatio(),
+      window.innerHeight * this.renderer.getPixelRatio()
+    );
+    this.composer.addPass(this.smaaPass);
+    this.composer.addPass(new OutputPass());
+
+    this.manualFlight = new ManualFlightClient(() => this.updateFlightUI());
+
+    this.applyQueryDefaults();
+    this.buildHUD();
+
+    window.addEventListener("resize", this.onResize);
+    window.addEventListener("keydown", this.onHotkey);
+
+    // Expose deterministic hooks for visual verification
+    window.__setCamera = (pos, target) => {
+      this.cameraMode = "orbit";
+      this.camera.position.set(pos[0], pos[1], pos[2]);
+      this.controls.target.set(target[0], target[1], target[2]);
+      this.controls.update();
+      this.renderFrame();
+    };
+    window.__setFrame = (frame: number) => {
+      if (!this.replay) return;
+      this.frameFloat = Math.max(0, Math.min(this.replay.header.num_frames - 1, frame));
+      this.simClock = this.frameFloat / (this.replay.header.fps || 30) + 1.25;
+      this.syncFrameUI();
+      this.renderFrame();
+    };
+    window.__renderOnce = () => this.renderFrame();
+
+    void this.init();
+  }
+
+  private applyQueryDefaults(): void {
+    const dbg = this.query.get("debug");
+    if (dbg === "1") this.debugOpts.enabled = true;
+    const cars = this.query.get("cars");
+    if (cars === "1" || cars === "50" || cars === "all") this.carCountMode = cars;
+    const play = this.query.get("play");
+    if (play === "0") this.playing = false;
+  }
+
+  private buildHUD(): void {
+    this.hudRoot.innerHTML = `
+      <div class="hud-panel hud-top-left">
+        <div class="hud-title-row">
+          <div class="hud-brand"><span class="hud-dot"></span>ROCKET CAR RL</div>
+          <span style="font-size:10px;color:#8b9ab0;">M2 VIEWER</span>
+        </div>
+        <select id="replay-select"></select>
+        <div class="hud-caption">
+          <span id="replay-caption">Loading…</span>
+          <b id="train-time"></b>
+        </div>
+      </div>
+
+      <div class="hud-top-right">
+        <div class="hud-panel" style="display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+          <div class="btn-group" id="cam-group">
+            <button data-cam="orbit" class="active">Orbit</button>
+            <button data-cam="follow">Follow</button>
+            <button data-cam="cinematic">Cinematic</button>
+          </div>
+          <div class="btn-group" id="cars-group">
+            <button data-cars="1">1</button>
+            <button data-cars="50">50</button>
+            <button data-cars="all" class="active">All</button>
+            <button id="debug-toggle">Debug</button>
+          </div>
+          <div class="btn-group">
+            <button id="flight-btn">Manual Flight</button>
+            <button id="png-btn">PNG</button>
+            <button id="webm-btn">1080p60 WebM</button>
+          </div>
+          <div class="flight-status hidden" id="flight-status"></div>
+        </div>
+      </div>
+
+      <div class="hud-panel hud-telemetry" id="telemetry-panel">
+        <div class="tel-header">
+          <span>Telemetry (Car 0)</span>
+        </div>
+        <div class="overlay-toggles" id="overlay-toggles">
+          <button data-ov="rays" class="active">Rays</button>
+          <button data-ov="contacts" class="active">Wheels</button>
+          <button data-ov="suction" class="active">Suction</button>
+          <button data-ov="velocity" class="active">Vel</button>
+          <button data-ov="goal" class="active">Goal</button>
+        </div>
+        <div id="telemetry-body"></div>
+      </div>
+
+      <div class="hud-panel hud-bottom">
+        <button id="play-btn">Pause</button>
+        <div class="scrub-wrap">
+          <input id="scrub" type="range" min="0" max="100" step="0.1" value="0" />
+          <span class="frame-readout" id="frame-readout">0 / 0</span>
+        </div>
+        <div class="btn-group" id="speed-group">
+          <button data-speed="0.1">0.1x</button>
+          <button data-speed="0.25">0.25x</button>
+          <button data-speed="0.5">0.5x</button>
+          <button data-speed="1" class="active">1x</button>
+        </div>
+      </div>
+
+      <div class="hud-credits">${VIEWER_CONFIG.attribution}</div>
+    `;
+
+    this.elReplaySelect = this.hudRoot.querySelector("#replay-select")!;
+    this.elCaption = this.hudRoot.querySelector("#replay-caption")!;
+    this.elTrainTime = this.hudRoot.querySelector("#train-time")!;
+    this.elPlayBtn = this.hudRoot.querySelector("#play-btn")!;
+    this.elScrub = this.hudRoot.querySelector("#scrub")!;
+    this.elFrameReadout = this.hudRoot.querySelector("#frame-readout")!;
+    this.elTelemetryPanel = this.hudRoot.querySelector("#telemetry-panel")!;
+    this.elTelemetryBody = this.hudRoot.querySelector("#telemetry-body")!;
+    this.elFlightBtn = this.hudRoot.querySelector("#flight-btn")!;
+    this.elFlightStatus = this.hudRoot.querySelector("#flight-status")!;
+
+    this.elReplaySelect.addEventListener("change", () => {
+      const entry = this.manifest.find((m) => m.id === this.elReplaySelect.value);
+      if (entry) void this.loadAndActivateReplay(entry);
+    });
+
+    this.elPlayBtn.addEventListener("click", () => {
+      this.playing = !this.playing;
+      this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
+    });
+
+    this.elScrub.addEventListener("input", () => {
+      this.frameFloat = parseFloat(this.elScrub.value);
+      this.syncFrameUI();
+    });
+
+    this.hudRoot.querySelectorAll<HTMLButtonElement>("#cam-group button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.cameraMode = btn.dataset.cam as CameraMode;
+        this.hudRoot.querySelectorAll("#cam-group button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+      });
+    });
+
+    this.hudRoot.querySelectorAll<HTMLButtonElement>("#cars-group button[data-cars]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.carCountMode = btn.dataset.cars as CarCountMode;
+        this.hudRoot.querySelectorAll("#cars-group button[data-cars]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+      });
+    });
+
+    const dbgBtn = this.hudRoot.querySelector<HTMLButtonElement>("#debug-toggle")!;
+    const refreshDebugPanel = () => {
+      dbgBtn.classList.toggle("active", this.debugOpts.enabled);
+      this.elTelemetryPanel.classList.toggle("hidden", !this.debugOpts.enabled);
+    };
+    dbgBtn.addEventListener("click", () => {
+      this.debugOpts.enabled = !this.debugOpts.enabled;
+      refreshDebugPanel();
+    });
+    refreshDebugPanel();
+
+    this.hudRoot.querySelectorAll<HTMLButtonElement>("#overlay-toggles button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.ov as keyof Omit<DebugOverlayState, "enabled">;
+        this.debugOpts[key] = !this.debugOpts[key];
+        btn.classList.toggle("active", this.debugOpts[key]);
+      });
+    });
+
+    this.hudRoot.querySelectorAll<HTMLButtonElement>("#speed-group button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.playbackSpeed = parseFloat(btn.dataset.speed || "1");
+        this.hudRoot.querySelectorAll("#speed-group button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+      });
+    });
+
+    this.elFlightBtn.addEventListener("click", () => this.toggleManualFlight());
+    this.hudRoot.querySelector("#png-btn")!.addEventListener("click", () => this.exportPNG());
+    this.hudRoot.querySelector("#webm-btn")!.addEventListener("click", () => void this.exportWebM());
+  }
+
+  private toggleManualFlight(): void {
+    this.manualFlightMode = !this.manualFlightMode;
+    if (this.manualFlightMode) {
+      this.elFlightBtn.classList.add("flight-on");
+      this.elFlightStatus.classList.remove("hidden");
+      this.debugOpts.enabled = true;
+      this.elTelemetryPanel.classList.remove("hidden");
+      this.hudRoot.querySelector("#debug-toggle")?.classList.add("active");
+      this.manualFlight.connect();
+    } else {
+      this.elFlightBtn.classList.remove("flight-on");
+      this.elFlightStatus.classList.add("hidden");
+      this.manualFlight.disconnect();
+    }
+    this.updateFlightUI();
+  }
+
+  private updateFlightUI(): void {
+    if (!this.manualFlightMode) return;
+    this.elFlightStatus.textContent = `${this.manualFlight.statusMessage} · WASD/Space/Shift/Q/E/Z/X/F/R/C`;
+  }
+
+  private async init(): Promise<void> {
+    try {
+      this.manifest = await loadManifest();
+      this.elReplaySelect.innerHTML = this.manifest
+        .map((m) => `<option value="${m.id}">${m.label}</option>`)
+        .join("");
+
+      const reqReplay = this.query.get("replay");
+      const initial = this.manifest.find((m) => m.id === reqReplay) ?? this.manifest[0];
+      if (!initial) throw new Error("No replays listed in manifest.json");
+      this.elReplaySelect.value = initial.id;
+      await this.loadAndActivateReplay(initial);
+
+      const qFrame = this.query.get("frame");
+      if (qFrame !== null && !Number.isNaN(parseFloat(qFrame))) {
+        this.frameFloat = Math.max(0, Math.min(this.replay!.header.num_frames - 1, parseFloat(qFrame)));
+        this.simClock = this.frameFloat / (this.replay!.header.fps || 30) + 1.25;
+      }
+
+      const qCam = this.query.get("cam");
+      const qTarget = this.query.get("target");
+      if (qCam && qTarget) {
+        const cp = qCam.split(",").map(Number);
+        const tp = qTarget.split(",").map(Number);
+        if (cp.length === 3 && tp.length === 3 && cp.every(Number.isFinite) && tp.every(Number.isFinite)) {
+          this.camera.position.set(cp[0], cp[1], cp[2]);
+          this.controls.target.set(tp[0], tp[1], tp[2]);
+          this.controls.update();
+        }
+      }
+
+      this.syncFrameUI();
+      this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
+      this.renderFrame();
+      window.__viewerReady = true;
+      this.animate();
+    } catch (err) {
+      console.error("[viewer] Init error:", err);
+      window.__viewerError = String(err);
+      this.elCaption.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async loadAndActivateReplay(entry: ReplayManifestEntry): Promise<void> {
+    const replay = await loadReplay(entry.id, entry.file);
+    this.replay = replay;
+    this.frameFloat = 0;
+
+    // Clean up previous scene objects
+    if (this.worldVisuals) {
+      this.scene.remove(this.worldVisuals.group);
+      this.worldVisuals.dispose();
+    }
+    if (this.carFleet) {
+      this.scene.remove(this.carFleet.group);
+      this.carFleet.dispose();
+    }
+    if (this.thrusters) {
+      this.scene.remove(this.thrusters.group);
+      this.thrusters.dispose();
+    }
+    if (this.suction) {
+      this.scene.remove(this.suction.group);
+      this.suction.dispose();
+    }
+    if (this.debuggerOverlay) {
+      this.scene.remove(this.debuggerOverlay.group);
+      this.debuggerOverlay.dispose();
+    }
+
+    const h = replay.header;
+    this.worldVisuals = buildWorldVisuals(h.world);
+    this.scene.add(this.worldVisuals.group);
+
+    this.carStates = Array.from({ length: Math.max(1, h.num_cars) }, () => createEmptyCarState());
+    this.carFleet = new CarFleetRenderer(h.num_cars, h.wheel_mounts);
+    this.thrusters = new ThrusterRenderer(h.num_cars, h.thruster_pos, h.thruster_dir);
+    this.suction = new SuctionRenderer(h.num_cars);
+    this.debuggerOverlay = new DebuggerOverlay(h.obs_ray_dirs, h.obs_ray_max_dist, h.wheel_mounts);
+
+    this.scene.add(this.carFleet.group);
+    this.scene.add(this.thrusters.group);
+    this.scene.add(this.suction.group);
+    this.scene.add(this.debuggerOverlay.group);
+
+    this.elCaption.textContent = h.caption || entry.label;
+    this.elTrainTime.textContent = `Training time: ${h.training_time_s.toFixed(1)}s`;
+    this.elScrub.max = String(Math.max(0, h.num_frames - 1));
+    this.elScrub.value = "0";
+    this.syncFrameUI();
+
+    // Frame camera nicely for the chosen replay
+    if (entry.id === "demo_ceiling") {
+      this.camera.position.set(5.5, 5.2, 16.5);
+      this.controls.target.set(0, 7.1, 22.0);
+    } else if (entry.id === "demo_closeup") {
+      this.camera.position.set(-4.2, 1.85, 0.2);
+      this.controls.target.set(0, 0.55, 4.8);
+    } else if (entry.id === "demo_curved") {
+      this.camera.position.set(16.5, 8.5, 48.0);
+      this.controls.target.set(0, 4.5, 57.5);
+    } else {
+      this.camera.position.set(-23.0, 15.5, -26.0);
+      this.controls.target.set(0, 0.8, 12.0);
+    }
+    this.controls.update();
+  }
+
+  private getActiveCarCount(): number {
+    if (!this.replay) return 0;
+    const total = this.replay.header.num_cars;
+    if (this.carCountMode === "1") return 1;
+    if (this.carCountMode === "50") return Math.min(50, total);
+    return total;
+  }
+
+  private syncFrameUI(): void {
+    if (!this.replay) return;
+    const total = Math.max(0, this.replay.header.num_frames - 1);
+    this.elScrub.value = String(this.frameFloat);
+    this.elFrameReadout.textContent = `${Math.floor(this.frameFloat)} / ${total}`;
+  }
+
+  private onHotkey = (e: KeyboardEvent) => {
+    if (this.manualFlightMode) return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      this.playing = !this.playing;
+      this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
+    } else if (e.code === "KeyH") {
+      document.body.classList.toggle("hide-hud");
+    }
+  };
+
+  private onResize = () => {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+    this.composer.setSize(w, h);
+    this.bloomPass.resolution.set(w, h);
+    this.smaaPass.setSize(
+      w * this.renderer.getPixelRatio(),
+      h * this.renderer.getPixelRatio()
+    );
+  };
+
+  private updateCamera(focusCar: CarState | null, time: number): void {
+    if (this.cameraMode === "orbit" || !focusCar) {
+      this.controls.update();
+      return;
+    }
+
+    this.tmpCarPos.set(focusCar.pos[0], focusCar.pos[1], focusCar.pos[2]);
+    this.tmpCarQuat.set(focusCar.quat[1], focusCar.quat[2], focusCar.quat[3], focusCar.quat[0]).normalize();
+
+    if (this.cameraMode === "follow") {
+      const offset = this.tmpVec.set(0, 2.2, -7.2).applyQuaternion(this.tmpCarQuat);
+      this.tmpFollowCam.copy(this.tmpCarPos).add(offset);
+      this.camera.position.lerp(this.tmpFollowCam, 0.12);
+      this.tmpFollowTarget.copy(this.tmpCarPos).add(new THREE.Vector3(0, 0.35, 0));
+      this.controls.target.lerp(this.tmpFollowTarget, 0.18);
+      this.controls.update();
+    } else if (this.cameraMode === "cinematic") {
+      const angle = time * 0.28 + 0.6;
+      const dist = 10.5;
+      this.tmpFollowCam.set(
+        this.tmpCarPos.x + Math.sin(angle) * dist,
+        this.tmpCarPos.y + 3.4 + Math.sin(time * 0.45) * 1.2,
+        this.tmpCarPos.z + Math.cos(angle) * dist
+      );
+      this.camera.position.lerp(this.tmpFollowCam, 0.06);
+      this.controls.target.lerp(this.tmpCarPos, 0.12);
+      this.controls.update();
+    }
+  }
+
+  private renderFrame(): void {
+    if (!this.replay || !this.carFleet || !this.thrusters || !this.suction || !this.worldVisuals) return;
+
+    this.worldVisuals.update(this.simClock);
+
+    let count = 0;
+    let dbgFrame = undefined;
+
+    if (this.manualFlightMode) {
+      const snap = this.manualFlight.getSnapshot();
+      if (snap) {
+        this.carStates[0] = snap.car;
+        dbgFrame = snap.debug;
+        count = 1;
+      } else {
+        sampleCarState(this.replay, this.frameFloat, 0, this.carStates[0]);
+        dbgFrame = this.replay.header.debug_car0[Math.floor(this.frameFloat)];
+        count = 1;
+      }
+    } else {
+      count = this.getActiveCarCount();
+      for (let i = 0; i < count; i++) {
+        sampleCarState(this.replay, this.frameFloat, i, this.carStates[i]);
+      }
+      dbgFrame = this.replay.header.debug_car0[Math.floor(this.frameFloat)];
+    }
+
+    const focusCar = count > 0 ? this.carStates[0] : null;
+    this.updateCamera(focusCar, this.simClock);
+
+    this.carFleet.update(this.carStates, count, this.camera.position);
+    this.thrusters.update(this.carStates, count, this.simClock);
+    this.suction.update(this.carStates, count, this.simClock);
+
+    if (this.debuggerOverlay) {
+      this.debuggerOverlay.update(focusCar, dbgFrame, this.replay.header.world.goal, this.debugOpts);
+    }
+
+    if (this.debugOpts.enabled && focusCar) {
+      this.elTelemetryBody.innerHTML = formatTelemetryHTML(focusCar, dbgFrame);
+    }
+
+    this.composer.render();
+  }
+
+  private animate = (): void => {
+    requestAnimationFrame(this.animate);
+    if (this.exportActive) return;
+
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this.lastPerfTime) * 0.001);
+    this.lastPerfTime = now;
+
+    if (this.playing && this.replay && !this.manualFlightMode) {
+      this.simClock += dt * this.playbackSpeed;
+      const fps = this.replay.header.fps || 30;
+      this.frameFloat += dt * fps * this.playbackSpeed;
+      const maxF = Math.max(0, this.replay.header.num_frames - 1);
+      if (this.frameFloat > maxF) this.frameFloat = 0;
+      this.syncFrameUI();
+    }
+
+    this.renderFrame();
+  };
+
+  private exportPNG(): void {
+    this.renderFrame();
+    const url = this.renderer.domElement.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `rocket_car_${this.replay?.id ?? "frame"}_${Math.floor(this.frameFloat)}.png`;
+    a.click();
+  }
+
+  private async exportWebM(): Promise<void> {
+    if (!this.replay || this.exportActive) return;
+    const btn = this.hudRoot.querySelector<HTMLButtonElement>("#webm-btn")!;
+    const origText = btn.textContent;
+    this.exportActive = true;
+    btn.disabled = true;
+    btn.textContent = "Recording…";
+
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    const origPR = this.renderer.getPixelRatio();
+
+    try {
+      // Resize to 1920x1080 @ 1x for crisp 1080p60 capture
+      this.renderer.setPixelRatio(1);
+      this.renderer.setSize(1920, 1080, false);
+      this.camera.aspect = 1920 / 1080;
+      this.camera.updateProjectionMatrix();
+      this.composer.setSize(1920, 1080);
+
+      const stream = this.renderer.domElement.captureStream(60);
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+        ? "video/webm;codecs=vp9"
+        : "video/webm";
+      const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 14_000_000 });
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      const donePromise = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => resolve(new Blob(chunks, { type: "video/webm" }));
+      });
+      recorder.start();
+
+      const fps = this.replay.header.fps || 30;
+      const totalOutFrames = Math.ceil((this.replay.header.num_frames / fps) * 60);
+      for (let f = 0; f < totalOutFrames; f++) {
+        this.frameFloat = Math.min(this.replay.header.num_frames - 1, (f / 60) * fps);
+        this.simClock = f / 60;
+        this.renderFrame();
+        btn.textContent = `Rec ${Math.round((f / totalOutFrames) * 100)}%`;
+        await new Promise((r) => setTimeout(r, 16));
+      }
+
+      recorder.stop();
+      const blob = await donePromise;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `rocket_car_${this.replay.id}_1080p60.webm`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } finally {
+      this.renderer.setPixelRatio(origPR);
+      this.renderer.setSize(origW, origH, true);
+      this.camera.aspect = origW / origH;
+      this.camera.updateProjectionMatrix();
+      this.composer.setSize(origW, origH);
+      btn.disabled = false;
+      btn.textContent = origText;
+      this.exportActive = false;
+      this.lastPerfTime = performance.now();
+    }
+  }
+}
+
+new RocketCarViewer();

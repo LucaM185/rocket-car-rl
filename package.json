@@ -1,0 +1,16 @@
+{
+  "name": "roadster-learning",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "assets": "node scripts/assets.mjs",
+    "viewer:dev": "npm --prefix viewer run dev",
+    "viewer:build": "npm --prefix viewer run build"
+  },
+  "dependencies": {
+    "@gltf-transform/core": "^4.1.2",
+    "@gltf-transform/functions": "^4.1.2",
+    "meshoptimizer": "^0.22.0"
+  }
+}
