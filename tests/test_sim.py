@@ -322,3 +322,45 @@ def test_hull_and_wheel_collision_detectors():
     w_bot = WorldGeometry().add_box((0.0, -0.9, 0.0), (5.0, 0.5, 5.0))  # top face at y=-0.4
     hc = hit_case(w_bot, (0.0, 0.0, 0.0), (0.0, -20.0, 0.0))
     assert hc[5] == 1.0 and hc[6] == 1.0 and hc[4] == 0.0
+
+
+def test_thin_wall_no_straddling_or_impaling():
+    """Full-throttle + rocket blast into a 0.80m thin wall never tunnels or clips CoM inside the wall."""
+    w = WorldGeometry.flat_platform(width=20.0, length=40.0, thickness=1.0)
+    w.add_box(center=(0.0, 2.0, 10.0), half_extents=(8.0, 2.0, 0.40))  # wall z in [9.6, 10.4]
+    sim = RocketCarSim(num_cars=16, world=w, config=SimConfig(spawn_pos=(0.0, 0.72, 14.0)), seed=0, auto_reset=False)
+    sim.pos[:, 0] = np.linspace(-4.0, 4.0, 16, dtype=np.float32)
+    sim.pos[:, 1] = 0.72
+    sim.pos[:, 2] = 15.0
+    sim.quat[:, :] = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)  # facing -Z into wall
+    act = np.zeros((16, ACT_DIM), dtype=np.float32)
+    act[:, 0] = 1.0
+    act[:, 2] = 1.0
+    for _ in range(120):
+        sim.step(act)
+        # CoM must never enter or cross past the solid wall face z=10.4
+        assert np.all(sim.pos[:, 2] >= 10.35), f"Car clipped/tunnelled into thin wall: min z={sim.pos[:,2].min():.3f}"
+
+
+def test_corner_wall_plus_floor_no_sinking():
+    """Simultaneous floor + vertical wall contact preserves full wall pushback (no dilution by n_hits)."""
+    w = WorldGeometry.flat_platform(width=20.0, length=40.0, thickness=1.0)
+    w.add_box(center=(0.0, 2.0, 10.0), half_extents=(8.0, 2.0, 0.50))  # front face at z=9.5
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 7.0), gravity=9.81)
+    sim = RocketCarSim(num_cars=1, world=w, config=cfg, seed=0, auto_reset=False)
+    act = np.zeros((1, ACT_DIM), dtype=np.float32)
+    act[0, 0] = 1.0  # full throttle
+    act[0, 2] = 0.6  # rear rocket into wall
+    for _ in range(90):
+        sim.step(act)
+    # Nose (z + 2.15) must not sink deeply past face z=9.5
+    assert float(sim.pos[0, 2]) + 2.15 <= 9.65, f"Car sank into wall face: z={sim.pos[0,2]:.3f}"
+
+
+def test_no_phantom_wheel_grip_inside_wall():
+    """A wheel mount embedded inside a solid wall must not produce phantom wheel contact."""
+    w = WorldGeometry().add_box(center=(0.0, 0.0, 0.0), half_extents=(5.0, 5.0, 5.0))
+    cfg = SimConfig(spawn_pos=(0.0, 0.0, 0.0), gravity=0.0, fall_y_threshold=-100.0)
+    sim = RocketCarSim(num_cars=1, world=w, config=cfg, seed=0, auto_reset=False)
+    sim.step(np.zeros((1, ACT_DIM), dtype=np.float32))
+    assert np.all(sim.wheel_contact[0] == 0.0), f"Phantom wheel contact inside solid box: {sim.wheel_contact[0]}"
