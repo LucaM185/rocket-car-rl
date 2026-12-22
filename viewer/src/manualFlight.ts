@@ -90,6 +90,9 @@ export class ManualFlightClient {
   private pendingCeiling = false;
   private latestSnapshot: ManualFlightSnapshot | null = null;
   private sendTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private wantConnected = false;
+  private lastUrl: string = VIEWER_CONFIG.manualFlightWsUrl;
 
   public status: "disconnected" | "connecting" | "connected" | "error" = "disconnected";
   public statusMessage = "Idle";
@@ -112,6 +115,11 @@ export class ManualFlightClient {
     this.onCatalog = onCatalog;
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && this.wantConnected && (!this.ws || this.ws.readyState >= WebSocket.CLOSING)) {
+        this.connect(this.lastUrl);
+      }
+    });
   }
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -130,7 +138,10 @@ export class ManualFlightClient {
   };
 
   public connect(url: string = VIEWER_CONFIG.manualFlightWsUrl): void {
-    this.disconnect();
+    this.lastUrl = url;
+    this.wantConnected = true;
+    this.clearReconnect();
+    this.closeSocketOnly();
     this.status = "connecting";
     this.statusMessage = `Connecting to ${url}…`;
     this.onStatus?.();
@@ -329,12 +340,19 @@ export class ManualFlightClient {
       };
 
       ws.onclose = () => {
-        if (this.status === "connected" || this.status === "connecting") {
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.clearTimer();
+        if (this.wantConnected) {
+          this.status = "connecting";
+          this.statusMessage = "Reconnecting…";
+          this.onStatus?.();
+          this.scheduleReconnect();
+        } else if (this.status === "connected" || this.status === "connecting") {
           this.status = "disconnected";
           this.statusMessage = "Disconnected";
           this.onStatus?.();
         }
-        this.clearTimer();
       };
     } catch {
       this.status = "error";
@@ -343,16 +361,40 @@ export class ManualFlightClient {
     }
   }
 
-  public disconnect(): void {
+  private closeSocketOnly(): void {
     this.clearTimer();
     if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        old.close();
       } catch {
         // noop
       }
-      this.ws = null;
     }
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null || !this.wantConnected) return;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.wantConnected && (!this.ws || this.ws.readyState >= WebSocket.CLOSING)) {
+        this.connect(this.lastUrl);
+      }
+    }, 1000);
+  }
+
+  public disconnect(): void {
+    this.wantConnected = false;
+    this.clearReconnect();
+    this.closeSocketOnly();
     this.status = "disconnected";
     this.statusMessage = "Idle";
     this.onStatus?.();

@@ -604,95 +604,105 @@ async def run_server(
     # Initialize the single shared 50-car simulation immediately
     setup_sim(state["level"], default_sim_cars, init_model, init_obs_norm, broadcast_init=False)
 
-    # Single shared background simulation loop (sleeps cleanly whenever training is active!)
+    # Single shared background simulation loop (offloads CPU work to thread so WS event loop never stalls!)
+    def _step_and_pack() -> dict[str, Any] | None:
+        if state["active_mode"] not in ("ai", "manual") or state["sim"] is None or not clients:
+            return None
+        sim = state["sim"]
+        act_arr = state["action"]
+        m = state["model"]
+        on = state["obs_norm"]
+        with _NUMBA_LOCK:
+            if state["active_mode"] not in ("ai", "manual") or state["sim"] is not sim:
+                return None
+            if m is not None and on is not None:
+                with torch.no_grad():
+                    norm_o = on.normalize(sim.obs)
+                    l_t = torch.from_numpy(sim.lidar) if m.use_vision else None
+                    p_t = torch.from_numpy(sim.peri_lidar) if m.use_peri else None
+                    act_t, _, _ = m.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
+                    act_arr[:, :] = act_t.numpy()
+            sim.step(act_arr)
+            gwps = state["gauntlet_wps"]
+            changed = False
+            if gwps is not None:
+                max_wi = len(gwps) - 1
+                gidx = state["gauntlet_idx"]
+                m_active = bool(state["manual_pole_active"])
+                m_pole = state["manual_pole_pos"]
+                t_wi = int(state["manual_target_wi"]) if m_active else max_wi
+                for i in range(sim.num_cars):
+                    wi = int(gidx[i])
+                    if wi != t_wi:
+                        wp = gwps[wi]
+                        dx = float(sim.pos[i, 0]) - wp.pos[0]
+                        dy = float(sim.pos[i, 1]) - wp.pos[1]
+                        dz = float(sim.pos[i, 2]) - wp.pos[2]
+                        if dx * dx + dy * dy + dz * dz <= wp.radius * wp.radius:
+                            wi = wi + (1 if t_wi > wi else -1)
+                            gidx[i] = wi
+                            if m_active and wi == t_wi and m_pole is not None:
+                                sim.car_goals[i, :] = m_pole
+                            else:
+                                sim.car_goals[i, :] = np.array(gwps[wi].pos, dtype=np.float32)
+                            changed = True
+                    elif m_active and m_pole is not None:
+                        if float(np.sum((sim.car_goals[i] - m_pole) ** 2)) > 1e-4:
+                            sim.car_goals[i, :] = m_pole
+                            changed = True
+
+            # Watchdog in live AI mode: respawn cars that fall deep into the void or stay wedged >5s
+            if state["active_mode"] == "ai" and state["stuck_ticks"] is not None:
+                st = state["stuck_ticks"]
+                spd = np.linalg.norm(sim.vel, axis=1)
+                d_goal = np.linalg.norm(sim.pos - sim.car_goals, axis=1)
+                wedged = (spd < 0.85) & (sim.hull_collision[:, 6] > 0.5) & (d_goal > 4.0)
+                st[wedged] += 1
+                st[~wedged] = 0
+                respawn_mask = (sim.pos[:, 1] < -6.5) | (st >= 150)
+                if np.any(respawn_mask):
+                    idxs = np.nonzero(respawn_mask)[0]
+                    for ci in idxs:
+                        ci_i = int(ci)
+                        st[ci_i] = 0
+                        sim.pos[ci_i, 0] = float(rng.uniform(-2.0, 2.0))
+                        sim.pos[ci_i, 1] = 0.72
+                        sim.pos[ci_i, 2] = float(rng.uniform(-2.0, 2.0))
+                        sim.vel[ci_i, :] = 0.0
+                        sim.angvel[ci_i, :] = 0.0
+                        sim.quat[ci_i, :] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                        sim.suction_strength[ci_i] = 0.0
+                        if gwps is not None:
+                            state["gauntlet_idx"][ci_i] = 0
+                            sim.car_goals[ci_i, :] = np.array(gwps[0].pos, dtype=np.float32)
+                    changed = True
+
+            if changed:
+                sim.sync_pole_obs()
+            disp_goal = (
+                state["manual_pole_pos"].tolist()
+                if (state["manual_pole_active"] and state["manual_pole_pos"] is not None)
+                else None
+            )
+            return _pack_state(sim, sim.num_cars, mode_tag=state["active_mode"], display_goal=disp_goal)
+
     async def sim_loop() -> None:
         while True:
             t0 = time.perf_counter()
-            if state["active_mode"] in ("ai", "manual") and state["sim"] is not None:
-                sim = state["sim"]
-                act_arr = state["action"]
-                m = state["model"]
-                on = state["obs_norm"]
-                if m is not None and on is not None:
-                    with torch.no_grad():
-                        norm_o = on.normalize(sim.obs)
-                        l_t = torch.from_numpy(sim.lidar) if m.use_vision else None
-                        p_t = torch.from_numpy(sim.peri_lidar) if m.use_peri else None
-                        act_t, _, _ = m.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
-                        act_arr[:, :] = act_t.numpy()
-                if clients and state["active_mode"] in ("ai", "manual"):
-                    with _NUMBA_LOCK:
-                        if state["active_mode"] not in ("ai", "manual"):
-                            continue
-                        sim.step(act_arr)
-                        gwps = state["gauntlet_wps"]
-                        changed = False
-                        if gwps is not None:
-                            max_wi = len(gwps) - 1
-                            gidx = state["gauntlet_idx"]
-                            m_active = bool(state["manual_pole_active"])
-                            m_pole = state["manual_pole_pos"]
-                            t_wi = int(state["manual_target_wi"]) if m_active else max_wi
-                            for i in range(sim.num_cars):
-                                wi = int(gidx[i])
-                                if wi != t_wi:
-                                    wp = gwps[wi]
-                                    dx = float(sim.pos[i, 0]) - wp.pos[0]
-                                    dy = float(sim.pos[i, 1]) - wp.pos[1]
-                                    dz = float(sim.pos[i, 2]) - wp.pos[2]
-                                    if dx * dx + dy * dy + dz * dz <= wp.radius * wp.radius:
-                                        wi = wi + (1 if t_wi > wi else -1)
-                                        gidx[i] = wi
-                                        if m_active and wi == t_wi and m_pole is not None:
-                                            sim.car_goals[i, :] = m_pole
-                                        else:
-                                            sim.car_goals[i, :] = np.array(gwps[wi].pos, dtype=np.float32)
-                                        changed = True
-                                elif m_active and m_pole is not None:
-                                    # Ensure car is aimed at the clicked pole once in target section
-                                    if float(np.sum((sim.car_goals[i] - m_pole) ** 2)) > 1e-4:
-                                        sim.car_goals[i, :] = m_pole
-                                        changed = True
-
-                        # Watchdog in live AI mode: respawn cars that fall deep into the void or stay wedged >5s
-                        if state["active_mode"] == "ai" and state["stuck_ticks"] is not None:
-                            st = state["stuck_ticks"]
-                            spd = np.linalg.norm(sim.vel, axis=1)
-                            d_goal = np.linalg.norm(sim.pos - sim.car_goals, axis=1)
-                            wedged = (spd < 0.85) & (sim.hull_collision[:, 6] > 0.5) & (d_goal > 4.0)
-                            st[wedged] += 1
-                            st[~wedged] = 0
-                            respawn_mask = (sim.pos[:, 1] < -6.5) | (st >= 150)
-                            if np.any(respawn_mask):
-                                idxs = np.nonzero(respawn_mask)[0]
-                                for ci in idxs:
-                                    ci_i = int(ci)
-                                    st[ci_i] = 0
-                                    sim.pos[ci_i, 0] = float(rng.uniform(-2.0, 2.0))
-                                    sim.pos[ci_i, 1] = 0.72
-                                    sim.pos[ci_i, 2] = float(rng.uniform(-2.0, 2.0))
-                                    sim.vel[ci_i, :] = 0.0
-                                    sim.angvel[ci_i, :] = 0.0
-                                    sim.quat[ci_i, :] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-                                    sim.suction_strength[ci_i] = 0.0
-                                    if gwps is not None:
-                                        state["gauntlet_idx"][ci_i] = 0
-                                        sim.car_goals[ci_i, :] = np.array(gwps[0].pos, dtype=np.float32)
-                                changed = True
-
-                        if changed:
-                            sim.sync_pole_obs()
-                        disp_goal = (
-                            state["manual_pole_pos"].tolist()
-                            if (state["manual_pole_active"] and state["manual_pole_pos"] is not None)
-                            else None
-                        )
-                        pkt = _pack_state(sim, sim.num_cars, mode_tag=state["active_mode"], display_goal=disp_goal)
-                    broadcast_threadsafe(pkt)
-                sleep_s = state["sim_dt"] - (time.perf_counter() - t0)
-                await asyncio.sleep(max(0.008, sleep_s))
-            else:
-                await asyncio.sleep(0.05)
+            try:
+                if state["active_mode"] in ("ai", "manual") and state["sim"] is not None and clients:
+                    pkt = await asyncio.to_thread(_step_and_pack)
+                    if pkt is not None:
+                        broadcast_threadsafe(pkt)
+                    sleep_s = state["sim_dt"] - (time.perf_counter() - t0)
+                    await asyncio.sleep(max(0.005, sleep_s))
+                else:
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[live_server] sim_loop recovered from error: {exc}")
+                await asyncio.sleep(0.1)
 
     async def handler(ws: Any) -> None:
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=4)
@@ -819,7 +829,7 @@ async def run_server(
         f"(level={init_level or arena}, mode={'AI' if init_model else 'manual'}, cars={default_sim_cars})"
     )
     try:
-        async with websockets.serve(handler, host, port):
+        async with websockets.serve(handler, host, port, ping_interval=None, max_queue=8):
             await asyncio.Future()
     finally:
         stop_training_sync()

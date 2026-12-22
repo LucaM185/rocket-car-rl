@@ -865,7 +865,9 @@ class RocketCarViewer {
     const dt = Math.min(0.1, (now - this.lastPerfTime) * 0.001);
     this.lastPerfTime = now;
 
-    if (this.playing && this.replay && !this.manualFlightMode) {
+    if (this.manualFlightMode) {
+      this.simClock += dt;
+    } else if (this.playing && this.replay) {
       this.simClock += dt * this.playbackSpeed;
       const fps = this.replay.header.fps || 30;
       this.frameFloat += dt * fps * this.playbackSpeed;
