@@ -150,7 +150,7 @@ class OllamaBackend(LLMBackend):
             "stream": False,
             "format": "json",
             "think": False,
-            "options": {"temperature": 0.9, "num_predict": 380, "num_ctx": 2048},
+            "options": {"temperature": 0.9, "num_predict": 480, "num_ctx": 2048},
             "keep_alive": "2m",
         }
         if image_b64:
@@ -313,9 +313,9 @@ def _run_successive_halving(
                 (run_dir / "error.txt").parent.mkdir(parents=True, exist_ok=True)
                 (run_dir / "error.txt").write_text(str(exc), encoding="utf-8")
 
-            # Save diagnostic outcome map PNG for every stage-2/3 candidate (and best stage-1)!
+            # Save diagnostic outcome map PNG for EVERY candidate (~2 ms, 8 KB) so Round 2+ ALWAYS has vision!
             img_rel = ""
-            if feats and (stage_idx >= 1 or orig_i == 0):
+            if feats:
                 world_tmp, cfg_tmp = LEVEL_SPECS[cfg.level].build_world(0.0)
                 wps_tmp = None
                 if cfg.level == "level10_gauntlet":
@@ -422,7 +422,9 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
                 reason = str(obj.get("reason", ""))[:180]
                 gemma_cands.append(validate_and_clamp_weights(obj, bounds))
                 gemma_reasons.append(reason)
-            except Exception:
+            except Exception as exc:
+                if round_invalid == 0:
+                    print(f"[Tune] First JSON parse/validation error: {exc} | sample={raw_txt[:160]!r}")
                 round_invalid += 1
                 gemma_cands.append(sample_random_weights(bounds, rng))
                 gemma_reasons.append("(random fallback — invalid JSON)")
