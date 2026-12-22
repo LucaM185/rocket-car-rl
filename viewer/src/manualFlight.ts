@@ -1,5 +1,16 @@
 import { VIEWER_CONFIG } from "./config";
-import type { CarState, DebugFrame } from "./types";
+import type { CarState, DebugFrame, WorldData } from "./types";
+
+export interface LiveInitPacket {
+  mode: "ai" | "manual";
+  level: string;
+  world: WorldData;
+  obs_ray_dirs: [number, number, number][];
+  obs_ray_max_dist: number;
+  thruster_pos: [number, number, number][];
+  thruster_dir: [number, number, number][];
+  wheel_mounts: [number, number, number][];
+}
 
 export interface ManualFlightSnapshot {
   car: CarState;
@@ -26,10 +37,14 @@ export class ManualFlightClient {
 
   public status: "disconnected" | "connecting" | "connected" | "error" = "disconnected";
   public statusMessage = "Idle";
+  public mode: "ai" | "manual" = "manual";
+  public levelName = "";
   private onStatus?: () => void;
+  private onInit?: (pkt: LiveInitPacket) => void;
 
-  constructor(onStatus?: () => void) {
+  constructor(onStatus?: () => void, onInit?: (pkt: LiveInitPacket) => void) {
     this.onStatus = onStatus;
+    this.onInit = onInit;
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
   }
@@ -69,6 +84,15 @@ export class ManualFlightClient {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            mode?: "ai" | "manual";
+            level?: string;
+            world?: WorldData;
+            obs_ray_dirs?: [number, number, number][];
+            obs_ray_max_dist?: number;
+            thruster_pos?: [number, number, number][];
+            thruster_dir?: [number, number, number][];
+            wheel_mounts?: [number, number, number][];
             pos?: [number, number, number];
             quat?: [number, number, number, number];
             vel?: [number, number, number];
@@ -86,6 +110,26 @@ export class ManualFlightClient {
             reward?: number;
             terms?: Record<string, number>;
           };
+          if (msg.type === "init" && msg.world) {
+            this.mode = msg.mode === "ai" ? "ai" : "manual";
+            this.levelName = msg.level ?? "live";
+            this.statusMessage =
+              this.mode === "ai"
+                ? `AI Live (${this.levelName})`
+                : `Manual Live (${this.levelName})`;
+            this.onInit?.({
+              mode: this.mode,
+              level: this.levelName,
+              world: msg.world,
+              obs_ray_dirs: msg.obs_ray_dirs ?? [],
+              obs_ray_max_dist: msg.obs_ray_max_dist ?? 40,
+              thruster_pos: msg.thruster_pos ?? VIEWER_CONFIG.car.defaultThrusterPos,
+              thruster_dir: msg.thruster_dir ?? VIEWER_CONFIG.car.defaultThrusterDir,
+              wheel_mounts: msg.wheel_mounts ?? VIEWER_CONFIG.car.defaultWheelMounts,
+            });
+            this.onStatus?.();
+            return;
+          }
           if (msg.pos && msg.quat) {
             const vel = msg.vel ?? [0, 0, 0];
             this.latestSnapshot = {

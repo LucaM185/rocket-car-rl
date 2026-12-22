@@ -13,7 +13,7 @@ import { VIEWER_CONFIG } from "./config";
 import { DebuggerOverlay, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
 import { SuctionRenderer } from "./effects/suction";
 import { ThrusterRenderer } from "./effects/thrusters";
-import { ManualFlightClient } from "./manualFlight";
+import { ManualFlightClient, type LiveInitPacket } from "./manualFlight";
 import { createEmptyCarState, loadManifest, loadReplay, sampleCarState } from "./replay";
 import type {
   CameraMode,
@@ -186,7 +186,10 @@ class RocketCarViewer {
     this.composer.addPass(this.smaaPass);
     this.composer.addPass(new OutputPass());
 
-    this.manualFlight = new ManualFlightClient(() => this.updateFlightUI());
+    this.manualFlight = new ManualFlightClient(
+      () => this.updateFlightUI(),
+      (pkt) => this.handleLiveInit(pkt)
+    );
 
     this.applyQueryDefaults();
     this.buildHUD();
@@ -259,20 +262,20 @@ class RocketCarViewer {
           </div>
           <div class="flight-status hidden" id="flight-status"></div>
         </div>
-      </div>
 
-      <div class="hud-panel hud-telemetry" id="telemetry-panel">
-        <div class="tel-header">
-          <span>Telemetry (Car 0)</span>
+        <div class="hud-panel hud-telemetry" id="telemetry-panel">
+          <div class="tel-header">
+            <span>Telemetry (Car 0)</span>
+          </div>
+          <div class="overlay-toggles" id="overlay-toggles">
+            <button data-ov="rays" class="active">Rays</button>
+            <button data-ov="contacts" class="active">Wheels</button>
+            <button data-ov="suction" class="active">Suction</button>
+            <button data-ov="velocity" class="active">Vel</button>
+            <button data-ov="goal" class="active">Goal</button>
+          </div>
+          <div id="telemetry-body"></div>
         </div>
-        <div class="overlay-toggles" id="overlay-toggles">
-          <button data-ov="rays" class="active">Rays</button>
-          <button data-ov="contacts" class="active">Wheels</button>
-          <button data-ov="suction" class="active">Suction</button>
-          <button data-ov="velocity" class="active">Vel</button>
-          <button data-ov="goal" class="active">Goal</button>
-        </div>
-        <div id="telemetry-body"></div>
       </div>
 
       <div class="hud-panel hud-bottom">
@@ -364,23 +367,36 @@ class RocketCarViewer {
     this.elFlightBtn.addEventListener("click", () => this.toggleManualFlight());
     const movePoleBtn = this.hudRoot.querySelector<HTMLButtonElement>("#move-pole-btn")!;
     movePoleBtn.addEventListener("click", () => {
+      // Auto-connect to the live server so moving the pole actually controls the AI car
+      if (!this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
       this.movePoleMode = !this.movePoleMode;
       movePoleBtn.classList.toggle("active", this.movePoleMode);
       this.renderer.domElement.style.cursor = this.movePoleMode ? "crosshair" : "";
     });
     this.hudRoot.querySelector("#rand-pole-btn")!.addEventListener("click", () => {
+      if (!this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
       if (this.manualFlightMode) {
         this.manualFlight.sendRandomPole();
-      } else if (this.worldVisuals && this.replay) {
-        const gx = (Math.random() * 2 - 1) * 20;
-        const gz = (Math.random() * 2 - 1) * 20;
-        this.liveGoal = [gx, 0.72, gz];
-        this.worldVisuals.setGoalPosition(gx, 0.72, gz);
       }
     });
+    let downX = 0;
+    let downY = 0;
     this.renderer.domElement.addEventListener("pointerdown", (e) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+    this.renderer.domElement.addEventListener("pointerup", (e) => {
       if (!this.movePoleMode && !e.shiftKey) return;
       if (e.button !== 0) return;
+      // Ignore camera orbit drags
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+      if (!this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
       const rect = this.renderer.domElement.getBoundingClientRect();
       this.pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       this.pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -416,9 +432,69 @@ class RocketCarViewer {
     this.updateFlightUI();
   }
 
+  private handleLiveInit(pkt: LiveInitPacket): void {
+    // Rebuild the 3D scene from the live server's actual level geometry!
+    if (this.worldVisuals) {
+      this.scene.remove(this.worldVisuals.group);
+      this.worldVisuals.dispose();
+    }
+    if (this.carFleet) {
+      this.scene.remove(this.carFleet.group);
+      this.carFleet.dispose();
+    }
+    if (this.thrusters) {
+      this.scene.remove(this.thrusters.group);
+      this.thrusters.dispose();
+    }
+    if (this.suction) {
+      this.scene.remove(this.suction.group);
+      this.suction.dispose();
+    }
+    if (this.debuggerOverlay) {
+      this.scene.remove(this.debuggerOverlay.group);
+      this.debuggerOverlay.dispose();
+    }
+
+    this.worldVisuals = buildWorldVisuals(pkt.world);
+    this.scene.add(this.worldVisuals.group);
+    this.liveGoal = [...pkt.world.goal] as [number, number, number];
+
+    this.carStates = [createEmptyCarState()];
+    this.carFleet = new CarFleetRenderer(1, pkt.wheel_mounts);
+    this.thrusters = new ThrusterRenderer(1, pkt.thruster_pos, pkt.thruster_dir);
+    this.suction = new SuctionRenderer(1);
+    this.debuggerOverlay = new DebuggerOverlay(pkt.obs_ray_dirs, pkt.obs_ray_max_dist, pkt.wheel_mounts);
+    this.scene.add(this.carFleet.group, this.thrusters.group, this.suction.group, this.debuggerOverlay.group);
+
+    this.elCaption.textContent =
+      pkt.mode === "ai"
+        ? `LIVE AI: ${pkt.level} — Click platform to move pole`
+        : `LIVE MANUAL: ${pkt.level}`;
+    this.elTrainTime.textContent = pkt.mode === "ai" ? "Live policy" : "Keyboard / Gamepad";
+
+    // Auto-enable Move Pole when connected to an AI pole-chase server
+    if (pkt.mode === "ai") {
+      this.movePoleMode = true;
+      const moveBtn = this.hudRoot.querySelector<HTMLButtonElement>("#move-pole-btn");
+      moveBtn?.classList.add("active");
+      this.renderer.domElement.style.cursor = "crosshair";
+    }
+
+    // Frame the full live platform cleanly
+    this.cameraMode = "orbit";
+    this.camera.position.set(-28, 22, -26);
+    this.controls.target.set(0, 0.7, 6);
+    this.controls.update();
+    this.updateFlightUI();
+  }
+
   private updateFlightUI(): void {
     if (!this.manualFlightMode) return;
-    this.elFlightStatus.textContent = `${this.manualFlight.statusMessage} · WASD/Space/Shift/Q/E/Z/X/F/R/C`;
+    if (this.manualFlight.mode === "ai") {
+      this.elFlightStatus.textContent = `${this.manualFlight.statusMessage} · Click or Shift+Click to move pole · R reset`;
+    } else {
+      this.elFlightStatus.textContent = `${this.manualFlight.statusMessage} · WASD/Space/Shift/Q/E/Z/X/F/R/C`;
+    }
   }
 
   private async init(): Promise<void> {
@@ -454,6 +530,9 @@ class RocketCarViewer {
 
       this.syncFrameUI();
       this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
+      if (this.query.get("live") === "1" && !this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
       this.renderFrame();
       window.__viewerReady = true;
       this.animate();

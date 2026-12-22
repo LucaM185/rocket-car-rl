@@ -163,12 +163,11 @@ select {
   margin-top: 2px;
 }
 
-/* Right telemetry drawer */
+/* Right telemetry drawer (flows inside .hud-top-right so it never overlaps buttons) */
 .hud-telemetry {
-  position: fixed;
-  top: 106px;
-  right: 14px;
   width: 248px;
+  max-height: calc(100vh - 190px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
