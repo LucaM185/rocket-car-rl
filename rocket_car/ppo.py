@@ -591,8 +591,19 @@ def train_ppo(
     }
     (run_dir / "metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    # Generate diagnostic HTML report
-    from .report import write_training_report
+    # Generate standalone simulation HTML + diagnostic HTML report
+    from .report import write_simulation_html, write_training_report
+
+    if replay_files:
+        latest_replay = run_dir / replay_files[-1]
+        if latest_replay.exists():
+            write_simulation_html(
+                run_dir / "simulation.html",
+                latest_replay,
+                title=f"Simulation — {cfg.level} (seed {cfg.seed})",
+            )
+            summary["simulation_html"] = "simulation.html"
+            (run_dir / "metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     write_training_report(run_dir / "report.html", summary)
     return summary

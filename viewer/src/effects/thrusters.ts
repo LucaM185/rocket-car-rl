@@ -13,8 +13,7 @@ import type { CarState } from "../types";
 export class ThrusterRenderer {
   public readonly group = new THREE.Group();
   private readonly maxInstances: number;
-  private readonly thrusterPos: [number, number, number][];
-  private readonly thrusterDir: [number, number, number][];
+  private readonly nozzles = VIEWER_CONFIG.car.thrusterNozzles;
 
   private readonly coreMesh: THREE.InstancedMesh;
   private readonly mistMesh: THREE.InstancedMesh;
@@ -40,12 +39,10 @@ export class ThrusterRenderer {
 
   constructor(
     maxCars: number,
-    thrusterPos?: [number, number, number][],
-    thrusterDir?: [number, number, number][]
+    _thrusterPos?: [number, number, number][],
+    _thrusterDir?: [number, number, number][]
   ) {
-    this.thrusterPos = thrusterPos ?? VIEWER_CONFIG.car.defaultThrusterPos;
-    this.thrusterDir = thrusterDir ?? VIEWER_CONFIG.car.defaultThrusterDir;
-    this.maxInstances = Math.max(1, maxCars * this.thrusterPos.length);
+    this.maxInstances = Math.max(1, maxCars * this.nozzles.length);
 
     this.coreIntensities = new Float32Array(this.maxInstances);
     this.mistIntensities = new Float32Array(this.maxInstances);
@@ -201,34 +198,34 @@ export class ThrusterRenderer {
       this.tmpCarQuat.set(s.quat[1], s.quat[2], s.quat[3], s.quat[0]).normalize();
       this.tmpVel.set(s.vel[0], s.vel[1], s.vel[2]);
 
-      for (let t = 0; t < this.thrusterPos.length; t++) {
-        const level = s.thrusters[t] || 0;
+      for (let t = 0; t < this.nozzles.length; t++) {
+        const n = this.nozzles[t];
+        const boostLevel = (n.boostShare || 0) * (s.thrusters[0] || 0);
+        const level = Math.max(s.thrusters[n.group] || 0, boostLevel);
         if (level < 0.02 || slot >= this.maxInstances) continue;
 
-        const isMainRear = t === 0;
-        const p = this.thrusterPos[t];
-        const d = this.thrusterDir[t];
+        const p = n.pos;
+        const d = n.exhaustDir;
 
         // World nozzle origin
         this.tmpNozzlePos.set(p[0], p[1], p[2]).applyQuaternion(this.tmpCarQuat).add(this.tmpCarPos);
 
-        // Exhaust blows OPPOSITE force direction `thruster_dir`
-        this.tmpExhaustDir.set(-d[0], -d[1], -d[2]).applyQuaternion(this.tmpCarQuat).normalize();
+        // Exhaust plume direction directly from nozzle layout
+        this.tmpExhaustDir.set(d[0], d[1], d[2]).applyQuaternion(this.tmpCarQuat).normalize();
 
         // Inherit car velocity tilt/stretch subtly for realistic fast-moving plume
         const speed = this.tmpVel.length();
         const stretch = Math.min(0.45, speed * 0.012);
         this.tmpJetDir.copy(this.tmpExhaustDir);
         if (speed > 1.0) {
-          // Slight lag bend opposite lateral velocity
           const velBias = Math.min(0.18, speed * 0.004);
           this.tmpJetDir.addScaledVector(this.tmpVel, -velBias / speed).normalize();
         }
 
-        const baseLen = isMainRear ? 1.55 : 0.72;
-        const baseRad = isMainRear ? 1.05 : 0.56;
+        const baseLen = n.length;
+        const baseRad = n.radius;
         const pulse = 0.92 + 0.08 * Math.sin(time * 47.0 + c * 3.1 + t * 5.7);
-        const coreLen = (0.35 + baseLen * level) * (1 + stretch) * pulse;
+        const coreLen = (0.20 + baseLen * level) * (1 + stretch) * pulse;
         const mistLen = coreLen * 1.45;
         const radScale = baseRad * (0.65 + 0.45 * level);
 

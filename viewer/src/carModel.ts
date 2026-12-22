@@ -170,17 +170,23 @@ function buildPlaceholderBodyParts(detail: "high" | "med" | "low"): MaterialPart
     }
   }
 
-  // Thruster nozzle carbon housings at exact physics thruster_pos
-  const rearNozzleOuter = new THREE.CylinderGeometry(0.145, 0.175, 0.16, detail === "high" ? 18 : 10);
-  rearNozzleOuter.rotateX(Math.PI / 2);
-  rearNozzleOuter.translate(0, -0.01, -2.14);
-  trimGeos.push(prepGeo(rearNozzleOuter));
-
-  for (const sx of [-1, 1]) {
-    const sideNozzle = new THREE.CylinderGeometry(0.065, 0.08, 0.12, 10);
-    sideNozzle.rotateZ(Math.PI / 2);
-    sideNozzle.translate(sx * 0.95, 0.22, 0);
-    trimGeos.push(prepGeo(sideNozzle));
+  // Thruster nozzle carbon housings at all 14 exterior nozzle positions:
+  // 4 back, 2 front, 4 left edge pointing back, 4 right edge pointing back
+  const cylSegs = detail === "high" ? 16 : detail === "med" ? 10 : 8;
+  const upAxis = new THREE.Vector3(0, 1, 0);
+  for (const n of VIEWER_CONFIG.car.thrusterNozzles) {
+    if (!n.exterior) continue;
+    const isRear = n.group === 0;
+    const isFront = n.group === 1;
+    const rTip = isRear ? 0.088 : isFront ? 0.056 : 0.044;
+    const rBase = rTip * 1.24;
+    const len = isRear ? 0.14 : isFront ? 0.10 : 0.13;
+    const nozzle = new THREE.CylinderGeometry(rTip, rBase, len, cylSegs);
+    const dir = new THREE.Vector3(n.exhaustDir[0], n.exhaustDir[1], n.exhaustDir[2]).normalize();
+    const q = new THREE.Quaternion().setFromUnitVectors(upAxis, dir);
+    nozzle.applyQuaternion(q);
+    nozzle.translate(n.pos[0], n.pos[1], n.pos[2]);
+    trimGeos.push(prepGeo(nozzle));
   }
 
   // Recessed black rear tail fascia band framing the glowing red light bar
