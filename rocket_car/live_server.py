@@ -131,12 +131,18 @@ def _pack_state(sim: RocketCarSim, show_n: int, mode_tag: str = "sim") -> dict[s
 
 
 def _make_init_packet(sim: RocketCarSim, mode: str, level_name: str, show_n: int, bounds: list[float]) -> dict[str, Any]:
+    waypoints: list[dict[str, Any]] = []
+    if level_name == "level10_gauntlet":
+        from .levels import _get_gauntlet_course
+        for i, wp in enumerate(_get_gauntlet_course().waypoints):
+            waypoints.append({"idx": i, "pos": list(wp.pos), "kind": wp.kind, "radius": wp.radius, "module": wp.module})
     return {
         "type": "init",
         "mode": mode,
         "level": level_name,
         "num_cars": show_n,
         "world": serialize_world(sim),
+        "waypoints": waypoints,
         "obs_ray_dirs": sim.config.obs_ray_dirs.tolist(),
         "obs_ray_max_dist": float(sim.config.obs_ray_max_dist),
         "thruster_pos": sim.config.thruster_pos.tolist(),
@@ -144,6 +150,30 @@ def _make_init_packet(sim: RocketCarSim, mode: str, level_name: str, show_n: int
         "wheel_mounts": sim.config.wheel_mounts.tolist(),
         "bounds": bounds,
         "catalog": _build_catalog(),
+    }
+
+
+def _pack_swarm(env: Any, max_cars: int = 128) -> dict[str, Any]:
+    sim = env.sim
+    n = min(max_cars, sim.num_cars)
+    pos = sim.pos[:n]
+    qx = sim.quat[:n, 1]
+    qz = sim.quat[:n, 3]
+    up_y = 1.0 - 2.0 * (qx * qx + qz * qz)
+    return {
+        "type": "train_swarm",
+        "n": n,
+        "x": np.round(pos[:, 0], 2).tolist(),
+        "y": np.round(pos[:, 1], 2).tolist(),
+        "z": np.round(pos[:, 2], 2).tolist(),
+        "up_y": np.round(up_y, 2).tolist(),
+        "suc": np.round(sim.suction_strength[:n], 2).tolist(),
+        "hit": sim.hull_collision[:n, 6].astype(np.uint8).tolist(),
+        "wp": env.state.wp_idx[:n].tolist(),
+        "below_pct": round(100.0 * float(np.mean(sim.pos[:, 1] < -0.15)), 1),
+        "mean_up_y": round(float(np.mean(1.0 - 2.0 * (sim.quat[:, 1] ** 2 + sim.quat[:, 3] ** 2))), 3),
+        "mean_spd": round(float(np.mean(np.linalg.norm(sim.vel, axis=1))), 2),
+        "mean_z": round(float(np.mean(sim.pos[:, 2])), 1),
     }
 
 
@@ -284,8 +314,18 @@ async def run_server(
             if lvl not in LEVEL_SPECS:
                 lvl = "level10_gauntlet"
             t_cars = max(64, min(2048, int(cfg_msg.get("num_cars", 512))))
+            rollout_steps = max(16, min(256, int(cfg_msg.get("rollout_steps", 64))))
             total_steps = max(65536, int(cfg_msg.get("total_steps", 2_000_000)))
             lr = float(cfg_msg.get("lr", 3e-4))
+            gamma = float(cfg_msg.get("gamma", 0.99))
+            gae_lambda = float(cfg_msg.get("gae_lambda", 0.95))
+            clip_eps = float(cfg_msg.get("clip_eps", 0.2))
+            ent_coef = float(cfg_msg.get("ent_coef", 0.005))
+            vf_coef = float(cfg_msg.get("vf_coef", 0.5))
+            epochs = max(1, min(12, int(cfg_msg.get("epochs", 4))))
+            minibatch_size = max(256, min(16384, int(cfg_msg.get("minibatch_size", 2048))))
+            target_kl = float(cfg_msg.get("target_kl", 0.03))
+            hidden_dim = max(64, min(512, int(cfg_msg.get("hidden_dim", 256))))
             device = str(cfg_msg.get("device", "mps"))
             if device not in ("mps", "cpu", "auto"):
                 device = "mps"
@@ -317,7 +357,7 @@ async def run_server(
             state["pause_event"] = pause_ev
             state["save_event"] = save_ev
 
-            # Send matching world init packet immediately so the 3D scene swaps to the trained level!
+            # Send matching world init packet immediately so both Playground and Train Studio swap maps!
             world_preview, cfg_preview = LEVEL_SPECS[lvl].build_world(0.0)
             with _NUMBA_LOCK:
                 tmp_sim = RocketCarSim(num_cars=50, world=world_preview, config=cfg_preview, seed=seed, auto_reset=False)
@@ -331,7 +371,7 @@ async def run_server(
                     "level": lvl,
                     "run_dir": str(run_dir),
                     "update": 0,
-                    "num_updates": max(1, total_steps // (t_cars * 64)),
+                    "num_updates": max(1, total_steps // (t_cars * rollout_steps)),
                     "steps": 0,
                     "target_steps": total_steps,
                     "sps": 0,
@@ -340,6 +380,10 @@ async def run_server(
                     "train_sr": 0,
                     "best_eval_sr": 0,
                     "difficulty": 0,
+                    "t_sim_s": 0,
+                    "t_inf_s": 0,
+                    "t_upd_s": 0,
+                    "wp_funnel": [],
                     "history": [],
                     "reward_terms": {},
                     "catalog": _build_catalog(),
@@ -360,9 +404,9 @@ async def run_server(
                 else:  # watch
                     if now - last_frame_ts[0] < 0.045:
                         return
-                    time.sleep(0.012)  # gentle pacing so cars read smoothly in 3D
+                    time.sleep(0.012)
                 last_frame_ts[0] = now
-                push_threadsafe(_pack_state(env.sim, 50, mode_tag="train"))
+                push_threadsafe(_pack_swarm(env, max_cars=128))
 
             def on_update(info: dict[str, Any]) -> None:
                 state["train_history"].append(info)
@@ -388,6 +432,10 @@ async def run_server(
                         "entropy": info["entropy"],
                         "pg_loss": info["pg_loss"],
                         "vf_loss": info["vf_loss"],
+                        "t_sim_s": info.get("t_sim_s", 0),
+                        "t_inf_s": info.get("t_inf_s", 0),
+                        "t_upd_s": info.get("t_upd_s", 0),
+                        "wp_funnel": info.get("wp_funnel", []),
                         "reward_terms": info["reward_terms"],
                         "history": state["train_history"],
                     }
@@ -399,13 +447,22 @@ async def run_server(
                         level=lvl,
                         seed=seed,
                         num_cars=t_cars,
-                        rollout_steps=64,
+                        rollout_steps=rollout_steps,
                         total_steps=total_steps,
                         lr=lr,
+                        gamma=gamma,
+                        gae_lambda=gae_lambda,
+                        clip_eps=clip_eps,
+                        ent_coef=ent_coef,
+                        vf_coef=vf_coef,
+                        epochs=epochs,
+                        minibatch_size=minibatch_size,
+                        target_kl=target_kl,
+                        hidden_dim=hidden_dim,
                         device=device,
                         curriculum=curriculum,
-                        eval_interval=max(4, min(10, (total_steps // (t_cars * 64)) // 6 or 4)),
-                        replay_interval=999999,  # live UI already visualizes training!
+                        eval_interval=max(4, min(10, (total_steps // (t_cars * rollout_steps)) // 6 or 4)),
+                        replay_interval=999999,
                     )
                     summary = train_ppo(
                         ppo_cfg,

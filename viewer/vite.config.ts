@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
@@ -10,5 +11,11 @@ export default defineConfig({
     outDir: "dist",
     assetsDir: "assets",
     target: "es2022",
+    rollupOptions: {
+      input: {
+        playground: resolve(__dirname, "index.html"),
+        train: resolve(__dirname, "train.html"),
+      },
+    },
   },
 });

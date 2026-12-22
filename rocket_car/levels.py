@@ -466,18 +466,20 @@ class LevelEnv:
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
         if self.level_name == "level10_gauntlet":
             self._sync_gauntlet_waypoints(mask)
-            # Recovery training: 15% of resets start slightly below/off-edge so the car learns to climb back up!
             if self.recovery_spawns:
-                rec_mask = self._pole_rng.random(idxs.size) < 0.15
+                n_r = idxs.size
+                u = self._pole_rng.random(n_r)
+                # 10% under-platform recovery, 50% random mid-course stage curriculum, 40% real start (WP 0)
+                rec_mask = u < 0.10
+                stage_mask = (u >= 0.10) & (u < 0.60)
                 rec_idxs = idxs[rec_mask]
                 if rec_idxs.size > 0:
                     side = np.where(self._pole_rng.random(rec_idxs.size) < 0.5, -1.0, 1.0).astype(np.float32)
                     self.sim.pos[rec_idxs, 0] = side * self._pole_rng.uniform(4.2, 8.5, size=rec_idxs.size).astype(np.float32)
-                    self.sim.pos[rec_idxs, 1] = self._pole_rng.uniform(-3.0, -0.6, size=rec_idxs.size).astype(np.float32)
+                    self.sim.pos[rec_idxs, 1] = self._pole_rng.uniform(-2.8, -0.6, size=rec_idxs.size).astype(np.float32)
                     self.sim.pos[rec_idxs, 2] = self._pole_rng.uniform(2.0, 22.0, size=rec_idxs.size).astype(np.float32)
-                    # Mild tilt/yaw so it practices leveling while boosting back up
-                    tilt = self._pole_rng.uniform(-0.28, 0.28, size=rec_idxs.size).astype(np.float32)
-                    ryaw = self._pole_rng.uniform(-0.4, 0.4, size=rec_idxs.size).astype(np.float32)
+                    tilt = self._pole_rng.uniform(-0.25, 0.25, size=rec_idxs.size).astype(np.float32)
+                    ryaw = self._pole_rng.uniform(-0.35, 0.35, size=rec_idxs.size).astype(np.float32)
                     cy, sy_q = np.cos(0.5 * ryaw), np.sin(0.5 * ryaw)
                     cr, sr = np.cos(0.5 * tilt), np.sin(0.5 * tilt)
                     self.sim.quat[rec_idxs, 0] = cy * cr
@@ -491,6 +493,40 @@ class LevelEnv:
                     self.state.prev_vert_err[rec_idxs] = np.abs(
                         self.sim.car_goals[rec_idxs, 1] - self.sim.pos[rec_idxs, 1]
                     ).astype(np.float32)
+
+                st_idxs = idxs[stage_mask]
+                if st_idxs.size > 0:
+                    wps = _get_gauntlet_course().waypoints
+                    n_wp = len(wps)
+                    # Build safe spawn poses just behind each module's entry waypoint (auto-adapts to course!)
+                    anchors: list[tuple[int, float, float, float]] = [
+                        (1, 0.0, 0.72, 26.0),     # before narrow_slalom #1
+                        (2, 3.0, 0.72, 35.5),     # before narrow_slalom #2
+                        (3, 0.0, 0.72, 46.0),     # before jump_gap
+                        (5, 0.0, 3.22, 65.0),     # before wall_hole
+                        (7, 0.0, 3.22, 89.0),     # before side_wall_bank
+                        (9, 0.0, 3.22, 108.0),    # before ceiling_tunnel
+                        (11, 0.0, 3.22, 127.0),   # before curved_ramp
+                        (13, 0.0, 9.12, 146.5),   # before elevated_finish
+                    ]
+                    valid_anchors = [a for a in anchors if a[0] < n_wp]
+                    if valid_anchors and _get_gauntlet_course().name == "gemma_gauntlet":
+                        picks = self._pole_rng.integers(0, len(valid_anchors), size=st_idxs.size)
+                        for k_i, car_idx in enumerate(st_idxs):
+                            wi, ax, ay, az = valid_anchors[int(picks[k_i])]
+                            self.state.wp_idx[car_idx] = wi
+                            self.state.max_wp_idx[car_idx] = wi
+                            self.sim.pos[car_idx, 0] = ax + float(self._pole_rng.uniform(-0.8, 0.8))
+                            self.sim.pos[car_idx, 1] = ay
+                            self.sim.pos[car_idx, 2] = az + float(self._pole_rng.uniform(-0.8, 0.8))
+                            self.sim.quat[car_idx, 0] = 1.0
+                            self.sim.quat[car_idx, 1] = 0.0
+                            self.sim.quat[car_idx, 2] = 0.0
+                            self.sim.quat[car_idx, 3] = 0.0
+                            self.sim.obs[car_idx, 12] = np.float32(ay / 20.0)
+                        st_mask = np.zeros(self.num_cars, dtype=np.bool_)
+                        st_mask[st_idxs] = True
+                        self._sync_gauntlet_waypoints(st_mask)
             self.sim.sync_pole_obs()
         if self.level_name == "level9_pole_chase":
             if self.dynamic_pole:
@@ -1114,7 +1150,7 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Track belly-up inversion on non-stunt sections (prevent staying upside-down under/on platforms)
     inverted = (up_y < -0.25) & (~is_stunt_surface)
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
-    belly_fail = env.state.inverted_steps >= 25  # ~0.83s upside-down => terminal fail
+    belly_fail = env.state.inverted_steps >= 30  # ~1.0s upside-down => terminal fail
 
     # Body +Z forward axis (horizontal projection) for straightness alignment on flat/slalom sections
     qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
@@ -1143,22 +1179,28 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         env._sync_gauntlet_waypoints(advance_mask)
 
     r_prog = wt["w_progress"] * delta_dist
-    r_vert = 1.0 * delta_vert
+    r_vert = 1.6 * delta_vert
     r_stage = wt["w_stage"] * advance_mask.astype(np.float32)
-    r_suction = wt["w_suction"] * suc * is_stunt_surface.astype(np.float32) * 0.25
-    # Stronger upright/straightness shaping so cars don't drive crookedly or wedge sideways
-    r_straight = wt.get("w_straight", 0.04) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
-    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.78 - up_y) * non_stunt * 0.75
-    r_scrape = -wt.get("w_scrape", 0.15) * any_hull * non_stunt - 2.0 * roof_hit * non_stunt - 18.0 * belly_fail.astype(np.float32)
-    # Strong negative reward for being below the platform + balanced lift recovery back up
-    r_below = -wt.get("w_below", 0.45) * below_flag - 0.18 * depth_below
-    r_recover = (2.2 * delta_y + 0.12 * lift_thr_min * np.maximum(0.0, up_y)) * below_flag
+    r_suction = wt["w_suction"] * suc * is_stunt_surface.astype(np.float32) * 0.35
+    # Encourage straight driving while moving, without paralyzing takeoff/jumps/slalom hops
+    r_straight = wt.get("w_straight", 0.03) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * non_stunt * 0.55
+    r_scrape = -wt.get("w_scrape", 0.03) * any_hull * non_stunt - 1.2 * roof_hit * non_stunt - 12.0 * belly_fail.astype(np.float32)
+    # Anti-parking penalty so cars never stall politely behind a slalom divider!
+    stalled = (speed < 1.8) & (~finished) & (~is_stunt_surface)
+    r_stall = -0.06 * stalled.astype(np.float32)
+    # Balanced lift discovery when the next waypoint is above (jump_gap, wall_hole, curved_ramp, finish island)
+    need_lift = (goals[:, 1] > pos[:, 1] + 0.8).astype(np.float32)
+    r_lift = 0.06 * lift_thr_min * need_lift * non_stunt * np.maximum(0.0, up_y)
+    # Clear negative reward for being below the platform + strong balanced lift recovery back up
+    r_below = -wt.get("w_below", 0.35) * below_flag - 0.15 * depth_below
+    r_recover = (2.5 * delta_y + 0.12 * lift_thr_min * np.maximum(0.0, up_y)) * below_flag
     r_succ = wt["w_success"] * finished.astype(np.float32)
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_flip + r_scrape + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
@@ -1167,6 +1209,8 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         "straight": r_straight,
         "flip_pen": r_flip,
         "scrape_pen": r_scrape,
+        "stall_pen": r_stall,
+        "lift": r_lift,
         "below_pen": r_below,
         "recover": r_recover,
         "success": r_succ,
@@ -1274,16 +1318,16 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         name="level10_gauntlet",
         objective_text="Traverse the full procedural multi-step stunt course (slalom walls, jump gap, hole, suction wall, ceiling tunnel, curved ramp, elevated finish island).",
         weight_bounds={
-            "w_progress": WeightBound(0.5, 5.0, 1.5, "Delta-distance progress to active waypoint"),
-            "w_stage": WeightBound(5.0, 40.0, 20.0, "Bonus per waypoint reached"),
-            "w_suction": WeightBound(0.0, 6.0, 2.0, "Suction engagement reward on wall/ceiling sections"),
-            "w_flip": WeightBound(0.2, 5.0, 1.4, "Anti-tilt/flip penalty on non-stunt sections"),
-            "w_straight": WeightBound(0.0, 0.3, 0.04, "Heading straightness reward while moving toward waypoint"),
-            "w_scrape": WeightBound(0.0, 1.0, 0.15, "Hull-scraping penalty on non-stunt sections"),
-            "w_below": WeightBound(0.0, 2.0, 0.45, "Per-step negative reward for being below platform height"),
-            "w_success": WeightBound(20.0, 100.0, 60.0, "Terminal finish bonus"),
+            "w_progress": WeightBound(0.5, 5.0, 2.5, "Delta-distance progress to active waypoint"),
+            "w_stage": WeightBound(5.0, 60.0, 35.0, "Bonus per waypoint reached"),
+            "w_suction": WeightBound(0.0, 6.0, 2.5, "Suction engagement reward on wall/ceiling sections"),
+            "w_flip": WeightBound(0.0, 4.0, 0.45, "Anti-tilt/flip penalty on non-stunt sections"),
+            "w_straight": WeightBound(0.0, 0.3, 0.03, "Heading straightness reward while moving toward waypoint"),
+            "w_scrape": WeightBound(0.0, 1.0, 0.03, "Hull-scraping penalty on non-stunt sections"),
+            "w_below": WeightBound(0.0, 2.0, 0.35, "Per-step negative reward for being below platform height"),
+            "w_success": WeightBound(20.0, 150.0, 100.0, "Terminal finish bonus"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
-            "w_time": WeightBound(0.0, 0.05, 0.005, "Per-step time cost"),
+            "w_time": WeightBound(0.0, 0.05, 0.015, "Per-step time cost"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action cost"),
         },
         build_world=_build_level10,

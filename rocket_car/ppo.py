@@ -752,12 +752,30 @@ def train_ppo(
                 {"update": upd, "eval_sr": best_sr if best_sr >= 0 else 0.0, "difficulty": env.difficulty, "elapsed_s": elapsed},
             )
         if on_update is not None:
+            wp_funnel: list[dict[str, Any]] = []
+            if cfg.level == "level10_gauntlet":
+                from .levels import _get_gauntlet_course
+                wps = _get_gauntlet_course().waypoints
+                mx = env.state.max_wp_idx
+                for wi, wp in enumerate(wps):
+                    wp_funnel.append(
+                        {
+                            "idx": wi,
+                            "module": wp.module,
+                            "kind": wp.kind,
+                            "pct": round(100.0 * float(np.mean(mx >= wi)), 1),
+                        }
+                    )
             on_update(
                 {
                     **hist_entry,
                     "num_updates": num_updates,
                     "target_steps": num_updates * T * N,
                     "best_eval_sr": round(max(0.0, best_sr), 4),
+                    "t_sim_s": round(tot_sim_s, 1),
+                    "t_inf_s": round(tot_inf_s, 1),
+                    "t_upd_s": round(tot_upd_s, 1),
+                    "wp_funnel": wp_funnel,
                     "run_dir": str(run_dir),
                 }
             )

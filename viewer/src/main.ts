@@ -10,7 +10,6 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 
 import { CarFleetRenderer } from "./carModel";
 import { VIEWER_CONFIG } from "./config";
-import { TrainingControlPanel } from "./controlPanel";
 import { DebuggerOverlay, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
 import { SuctionRenderer } from "./effects/suction";
 import { ThrusterRenderer } from "./effects/thrusters";
@@ -76,7 +75,6 @@ class RocketCarViewer {
 
   private manualFlightMode = false;
   private manualFlight: ManualFlightClient;
-  private controlPanel!: TrainingControlPanel;
   private elTrainUiBtn!: HTMLButtonElement;
   private movePoleMode = false;
   private liveGoal: [number, number, number] = [0, 0.72, 18];
@@ -194,28 +192,11 @@ class RocketCarViewer {
 
     this.manualFlight = new ManualFlightClient(
       () => this.updateFlightUI(),
-      (pkt) => this.handleLiveInit(pkt),
-      (ts) => {
-        this.controlPanel.updateStatus(ts);
-        if (ts.state === "training") {
-          this.elCaption.textContent = `TRAINING (${ts.level}): upd ${ts.update ?? 0}/${ts.num_updates ?? 0} · ${(ts.sps ?? 0).toFixed(0)} sps`;
-          this.elTrainTime.textContent = `ret ${(ts.mean_return ?? 0).toFixed(1)}`;
-        } else if (ts.state === "paused") {
-          this.elCaption.textContent = `PAUSED (${ts.level}): upd ${ts.update ?? 0}/${ts.num_updates ?? 0}`;
-        }
-      },
-      (cat) => this.controlPanel.setCatalog(cat, this.manualFlight.levelName)
+      (pkt) => this.handleLiveInit(pkt)
     );
 
     this.applyQueryDefaults();
     this.buildHUD();
-    this.controlPanel = new TrainingControlPanel({
-      onSend: (payload) => this.manualFlight.sendCommand(payload),
-      onEnsureLive: () => {
-        if (!this.manualFlightMode) this.toggleManualFlight();
-      },
-    });
-    this.hudRoot.appendChild(this.controlPanel.el);
 
     // Cursor placement preview ring for placing the pole on floors or the floating island
     const hrGeo = new THREE.RingGeometry(0.75, 1.05, 32);
@@ -296,7 +277,7 @@ class RocketCarViewer {
             <button id="move-pole-btn">Move Pole</button>
             <button id="rand-pole-btn">Random Pole</button>
             <button id="reset-car-btn" title="Reset car(s) to start (R)">Reset Car</button>
-            <button id="train-ui-btn" title="Open/close live training control panel">Train UI</button>
+            <button id="train-ui-btn" title="Open dedicated Training Studio in a new tab">Train UI ↗</button>
             <button id="png-btn">PNG</button>
             <button id="webm-btn">1080p60 WebM</button>
           </div>
@@ -433,12 +414,7 @@ class RocketCarViewer {
       }
     });
     this.elTrainUiBtn.addEventListener("click", () => {
-      const next = !this.controlPanel.isVisible();
-      this.controlPanel.setVisible(next);
-      this.elTrainUiBtn.classList.toggle("active", next);
-      if (next && !this.manualFlightMode) {
-        this.toggleManualFlight();
-      }
+      window.open("./train.html", "_blank", "noopener");
     });
     let downX = 0;
     let downY = 0;
@@ -631,8 +607,18 @@ class RocketCarViewer {
       this.elPlayBtn.textContent = this.playing ? "Pause" : "Play";
       if (this.query.get("live") === "1" && !this.manualFlightMode) {
         this.toggleManualFlight();
-        this.controlPanel.setVisible(true);
-        this.elTrainUiBtn.classList.add("active");
+        const qCkpt = this.query.get("checkpoint");
+        if (qCkpt) {
+          const qLvl = this.query.get("level") || undefined;
+          window.setTimeout(() => {
+            this.manualFlight.sendCommand({
+              type: "start_sim",
+              checkpoint: qCkpt,
+              level: qLvl,
+              num_cars: 50,
+            });
+          }, 350);
+        }
       }
       this.renderFrame();
       window.__viewerReady = true;
