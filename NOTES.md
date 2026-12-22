@@ -186,3 +186,10 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - **`v4_best (u50)`:** **`FINISH = 63/64 (98.4%)`** · **`peak_wp = 13.00/13`** · **`wall_ticks = 1,638 (-19.0% vs v3, -59.0% vs v2)`** · **`crashes = 409 (-10.5%)`** · `up_y = 0.881` · `below = 0.00%` · **under-platform recovery: `32/32 (100.0%!)`**
     - `v4_final (u60)`: `FINISH = 63/64 (98.4%)` · `peak_wp = 13.00/13` · `wall_ticks = 3,098` · `crashes = 389` · `up_y = 0.902` · `below = 0.00%` · recovery: `31/32 (96.9%)`
   - Live 50-car 3D Playground swapped onto `runs/level10_gauntlet_master_v4/best.pt` (with waypoint-routed manual pole clicks, stuck/fallen watchdog, offloaded `sim_loop`, WS keepalive fix, and auto-reconnect `3e4327d`/`95e19f3`).
+- **`runs/level10_gauntlet_master_v5` (`94b4649`, resumed from `master_v4/best.pt` with ultra-hard collision penalties `w_wall_hit = 4.0, w_crash = 14.0 [Δv > 1.8 m/s], w_scrape = 0.80, roof_hit = -8.0` + `+80.0` spotless-run bonus, MPS, `+5.24M` steps / `80` upd, `lr=8e-5`, `10m33s`, `8,537 sps`):**
+  - **128-car fixed eval SR:** **`100.0%`** (128/128 at both `upd 70` and `upd 80`, return `741.15`).
+  - **64-car deterministic eval from `WP 0` (exact OBB SAT physics):**
+    - `v4_before`: `FINISH = 63/64 (98.4%)` · `spotless = 0/64` · `wall = 1,638 (wp2=331, wp6=1,078)` · `crashes = 462` · `up_y = 0.881` · `rec = 32/32 (100.0%)`
+    - **`v5_best` & `v5_final`:** **`FINISH = 64/64 (100.0%)`** · **`spotless = 63/64 (98.4%!)`** · **`wall = 6 (wp2=0, wp6=0; -99.6% vs v4, -99.85% vs v2!)`** · **`crashes = 2 (-99.6%)`** · **`up_y = 0.960`** · **`rec = 29/32 (90.6%)`**
+  - Live 50-car 3D Playground swapped onto `runs/level10_gauntlet_master_v5/best.pt`.
+- **Procedural Random Wall-Hole Vision Course (`level11_vision_holes`, `76e47ab`):** enclosed `24 m × 11 m × 156 m` corridor with 6 procedural walls (`z = 22..132 m`) whose random `(hole_x, hole_y)` openings regenerate in-place every 6 PPO updates (zero Numba recompilation); goal stays fixed on centerline `(0, 2.5, 142)` so navigation relies 100% on `16×16` Fovea + `48×12` 360° Lidar CNN vision (`31/31` pytest passed).
