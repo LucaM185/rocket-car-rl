@@ -331,10 +331,12 @@ async def run_server(
                 sim.car_goals[:, :] = wp0[None, :]
                 sim.sync_pole_obs()
             elif lvl == "level12_proc_arena":
-                from .levels import _get_proc_arena_islands, sample_proc_arena_target
+                from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, sample_proc_arena_target
                 islands = _get_proc_arena_islands(world)
+                suc_spots = _get_proc_arena_suction_spots(world)
                 for ci in range(n_cars):
-                    sim.car_goals[ci, :] = sample_proc_arena_target(islands, sim.pos[ci], rng)
+                    pt, _ = sample_proc_arena_target(islands, sim.pos[ci], rng, suction_spots=suc_spots)
+                    sim.car_goals[ci, :] = pt
                 sim.sync_pole_obs()
             init_pkt = _make_init_packet(sim, "ai" if model_obj is not None else "manual", lvl, n_cars, bounds)
         state["level"] = lvl
@@ -372,11 +374,13 @@ async def run_server(
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
             elif state["level"] == "level12_proc_arena":
-                from .levels import _get_proc_arena_islands, randomize_proc_arena, sample_proc_arena_target
+                from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, randomize_proc_arena, sample_proc_arena_target
                 randomize_proc_arena(sim.world, sim._geom, rng, 0.0)
                 islands = _get_proc_arena_islands(sim.world)
+                suc_spots = _get_proc_arena_suction_spots(sim.world)
                 for ci in range(sim.num_cars):
-                    sim.car_goals[ci, :] = sample_proc_arena_target(islands, sim.pos[ci], rng)
+                    pt, _ = sample_proc_arena_target(islands, sim.pos[ci], rng, suction_spots=suc_spots)
+                    sim.car_goals[ci, :] = pt
                 init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
@@ -684,11 +688,13 @@ async def run_server(
                 dists_sq = np.sum((sim.pos - sim.car_goals) ** 2, axis=1)
                 hit_idxs = np.nonzero(dists_sq <= 3.8 * 3.8)[0]
                 if hit_idxs.size > 0:
-                    from .levels import _get_proc_arena_islands, sample_proc_arena_target
+                    from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, sample_proc_arena_target
                     islands = _get_proc_arena_islands(sim.world)
+                    suc_spots = _get_proc_arena_suction_spots(sim.world)
                     for ci in hit_idxs:
                         ci_i = int(ci)
-                        sim.car_goals[ci_i, :] = sample_proc_arena_target(islands, sim.pos[ci_i], rng)
+                        pt, _ = sample_proc_arena_target(islands, sim.pos[ci_i], rng, suction_spots=suc_spots)
+                        sim.car_goals[ci_i, :] = pt
                     changed = True
 
             # Watchdog in live AI mode: respawn cars that fall deep into the void or stay wedged >5s
@@ -798,13 +804,15 @@ async def run_server(
                             broadcast_threadsafe(init_pkt)
                             continue
                         if lvl == "level12_proc_arena":
-                            from .levels import _get_proc_arena_islands, randomize_proc_arena, sample_proc_arena_target
+                            from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, randomize_proc_arena, sample_proc_arena_target
                             randomize_proc_arena(state["sim"].world, state["sim"]._geom, rng, 0.0)
                             state["manual_pole_active"] = False
                             state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
                             islands = _get_proc_arena_islands(state["sim"].world)
+                            suc_spots = _get_proc_arena_suction_spots(state["sim"].world)
                             for ci in range(state["sim"].num_cars):
-                                state["sim"].car_goals[ci, :] = sample_proc_arena_target(islands, state["sim"].pos[ci], rng)
+                                pt, _ = sample_proc_arena_target(islands, state["sim"].pos[ci], rng, suction_spots=suc_spots)
+                                state["sim"].car_goals[ci, :] = pt
                             state["sim"].sync_pole_obs()
                             init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
                             state["last_init_pkt"] = init_pkt

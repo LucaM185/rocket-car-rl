@@ -273,11 +273,12 @@ class LevelEnv:
         return None
 
     def _assign_proc_targets(self, mask: np.ndarray) -> None:
-        """Assign each car in `mask` ONE focused 1-step 3D exercise (distance-normalized [16, 26]m)."""
+        """Assign each car in `mask` ONE focused 1-step 3D exercise (islands/air/floor + 25% random suction)."""
         idxs = np.nonzero(mask)[0]
         if idxs.size == 0:
             return
         islands = _get_proc_arena_islands(self.world)
+        suction_spots = _get_proc_arena_suction_spots(self.world)
         for ci in idxs:
             ci_i = int(ci)
             # 35% of exercises spawn on top of a random floating island; 65% on the main floor
@@ -290,8 +291,9 @@ class LevelEnv:
                 self.sim.pos[ci_i, 0] = float(self._pole_rng.uniform(-24.0, 24.0))
                 self.sim.pos[ci_i, 1] = 0.72
                 self.sim.pos[ci_i, 2] = float(self._pole_rng.uniform(-24.0, 24.0))
-            pt = sample_proc_arena_target(islands, self.sim.pos[ci_i], self._pole_rng)
+            pt, is_suc = sample_proc_arena_target(islands, self.sim.pos[ci_i], self._pole_rng, suction_spots=suction_spots)
             self.sim.car_goals[ci_i, :] = pt
+            self.state.side_at_gate[ci_i] = is_suc
             d0 = float(np.linalg.norm(self.sim.pos[ci_i] - pt))
             self.state.prev_dist[ci_i] = d0
             self.state.prev_vert_err[ci_i] = abs(float(pt[1]) - float(self.sim.pos[ci_i, 1]))
@@ -1627,13 +1629,52 @@ def _get_proc_arena_islands(world: WorldGeometry) -> list[tuple[float, float, fl
     return islands
 
 
+def _get_proc_arena_suction_spots(world: WorldGeometry) -> list[tuple[float, float, float]]:
+    """Extract random underside-of-bridge (ceiling) & vertical-wall-face suction target anchor spots."""
+    spots: list[tuple[float, float, float]] = []
+    # Boxes 11..20 are the 10 vertical obstacle walls; boxes 21..24 are the 4 overhead bridges
+    wall_start = 5 + _PA_N_ISLANDS
+    bridge_start = wall_start + _PA_N_WALLS
+    for idx in range(wall_start, min(bridge_start, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        if h[1] >= 2.2:
+            # Place spot flush against one side of the vertical wall at mid-height
+            if h[0] > h[2]:
+                spots.append((float(c[0]), float(c[1]) + 0.4, float(c[2]) - float(h[2]) - 0.75))
+                spots.append((float(c[0]), float(c[1]) + 0.4, float(c[2]) + float(h[2]) + 0.75))
+            else:
+                spots.append((float(c[0]) - float(h[0]) - 0.75, float(c[1]) + 0.4, float(c[2])))
+                spots.append((float(c[0]) + float(h[0]) + 0.75, float(c[1]) + 0.4, float(c[2])))
+    for idx in range(bridge_start, min(bridge_start + _PA_N_BRIDGES, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        # Place spot directly underneath the overhead bridge ceiling slab
+        spots.append((float(c[0]), float(c[1]) - float(h[1]) - 0.65, float(c[2])))
+    return spots
+
+
 def sample_proc_arena_target(
     islands: list[tuple[float, float, float, float, float]],
     car_pos: np.ndarray,
     rng: np.random.Generator,
-) -> np.ndarray:
-    """Sample one independent random 3D target in a balanced [16, 26]m distance band across islands/air/floor."""
+    suction_spots: list[tuple[float, float, float]] | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Sample one random 3D target in [16, 26]m band across islands, suction walls/ceilings, air & floor."""
     cx, cz = float(car_pos[0]), float(car_pos[2])
+    # 25% of exercises require sticking to a random wall face or overhead bridge ceiling with suction!
+    if suction_spots and float(rng.random()) < 0.25:
+        best_s = suction_spots[int(rng.integers(0, len(suction_spots)))]
+        best_err = 1e9
+        for _ in range(16):
+            sp = suction_spots[int(rng.integers(0, len(suction_spots)))]
+            d = math.hypot(sp[0] - cx, sp[2] - cz)
+            if 14.0 <= d <= 26.0:
+                return np.array(sp, dtype=np.float32), True
+            err = abs(d - 20.0)
+            if err < best_err:
+                best_err = err
+                best_s = sp
+        return np.array(best_s, dtype=np.float32), True
+
     best = (18.0, 0.85, 18.0)
     best_err = 1e9
     for _ in range(32):
@@ -1654,18 +1695,17 @@ def sample_proc_arena_target(
         else:
             tx = float(rng.uniform(-28.0, 28.0))
             tz = float(rng.uniform(-28.0, 28.0))
-            # Avoid placing floor targets directly underneath a floating island shadow
             if any(abs(tx - ix) <= ihx + 1.5 and abs(tz - iz) <= ihz + 1.5 for ix, _, iz, ihx, ihz in islands):
                 continue
             pt = (tx, 0.85, tz)
         d = math.hypot(pt[0] - cx, pt[2] - cz)
         if 16.0 <= d <= 26.0:
-            return np.array(pt, dtype=np.float32)
+            return np.array(pt, dtype=np.float32), False
         err = abs(d - 21.0)
         if err < best_err:
             best_err = err
             best = pt
-    return np.array(best, dtype=np.float32)
+    return np.array(best, dtype=np.float32), False
 
 
 def _generate_proc_arena_waypoints(world: WorldGeometry, rng: np.random.Generator) -> list[tuple[float, float, float]]:
@@ -1764,7 +1804,10 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     vert_blocked = (vert_err >= 1.4) & (h_dist < 6.0)
     lift_thr_min = np.minimum(env.sim.thruster_level[:, 4], env.sim.thruster_level[:, 5])
 
-    inverted = up_y < -0.25
+    is_suc_ex = env.state.side_at_gate
+    suc = env.sim.suction_strength
+    non_suc = (~is_suc_ex).astype(np.float32)
+    inverted = (up_y < -0.25) & (~is_suc_ex)
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
     belly_fail = env.state.inverted_steps >= 30
 
@@ -1779,18 +1822,21 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
     speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
     hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
-    env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
+    env.state.crashed_ever |= ((wall_hit > 0.5) | (roof_hit > 0.5)) & (~is_suc_ex)
 
-    # Single-target 1-step exercise: episode succeeds immediately upon reaching the 1 target!
-    reached = dist <= env.config.goal_radius
+    # Single-target 1-step exercise:
+    # - Normal targets: succeed immediately on reaching goal_radius
+    # - Suction exercises (wall face / bridge ceiling): MUST engage suction (suc >= 0.25) at the target!
+    in_zone = dist <= env.config.goal_radius
+    reached = np.where(is_suc_ex, in_zone & (suc >= 0.25), in_zone)
     finished = reached & (~fell_mask) & (~belly_fail)
     env.state.wp_idx = np.where(finished, 1, env.state.wp_idx)
     env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
 
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished)
-    idle_stall = (speed < 1.5) & (~finished)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished) & (~is_suc_ex)
+    idle_stall = (speed < 1.5) & (~finished) & (~is_suc_ex)
     is_stuck = thrust_stuck | idle_stall
     env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
 
@@ -1798,22 +1844,28 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_vert = wt.get("w_vert", 3.5) * delta_vert
     # Balanced underbody lift shaping when target is ABOVE the car (+ vertical climb velocity)
     need_up = (dy > 1.2).astype(np.float32)
-    r_lift = (0.14 * lift_thr_min * np.maximum(0.0, up_y) + 0.08 * np.clip(vel[:, 1], 0.0, 18.0)) * need_up
+    r_lift = (0.12 * lift_thr_min * np.maximum(0.0, up_y) + 0.10 * np.clip(vel[:, 1], 0.0, 18.0)) * need_up
+    # Suction reward on suction exercises (encourages sticking to bridge ceilings & vertical walls)
+    near_suc = (is_suc_ex & (dist < 8.0)).astype(np.float32)
+    r_suction = wt.get("w_suction", 1.8) * suc * near_suc
     # Strong penalty for parking directly above/below target with wrong altitude!
     r_vert_park = -1.2 * (vert_blocked & (speed < 2.5)).astype(np.float32)
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
-    r_wall = -wt["w_wall_hit"] * wall_hit
-    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash)
-    r_scrape = -wt["w_scrape"] * any_hull - 3.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
-    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
+    r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
+    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash) * non_suc
+    r_scrape = -wt["w_scrape"] * any_hull * non_suc - 3.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5 * non_suc
     r_stuck = (
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
         - 0.25 * idle_stall.astype(np.float32)
     )
-    # Distance-normalized effective speed (m/s) so long/hard paths aren't penalized vs short/easy paths!
+    # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
+    thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
+    r_fuel = -wt.get("w_fuel", 0.12) * thr_mean_sq
+    # Distance-normalized effective speed (m/s) — stronger reward for fast completion!
     elapsed_s = np.maximum(env.state.sim_time, 0.5)
     eff_speed = env.state.prev_h_cap / elapsed_s
-    speed_bonus = 120.0 * np.clip(eff_speed / 16.0, 0.0, 1.5).astype(np.float32)
+    speed_bonus = 180.0 * np.clip(eff_speed / 16.0, 0.0, 1.6).astype(np.float32)
     r_succ = (
         (wt["w_success"] + speed_bonus) * finished.astype(np.float32)
         + 40.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
@@ -1822,13 +1874,15 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_lift + r_vert_park + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
         "lift": r_lift,
+        "suction": r_suction,
         "vert_park": r_vert_park,
         "speed": r_speed,
+        "fuel_pen": r_fuel,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
         "scrape_pen": r_scrape,
@@ -1984,16 +2038,18 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.8, "Delta-distance progress to active random 3D waypoint"),
             "w_vert": WeightBound(0.5, 8.0, 3.5, "Potential-based vertical altitude delta reward (UP & DOWN)"),
-            "w_speed": WeightBound(0.0, 0.8, 0.30, "High approach-speed reward toward target"),
-            "w_stage": WeightBound(10.0, 100.0, 50.0, "Bonus per random 3D waypoint reached (+ speed bonus)"),
+            "w_speed": WeightBound(0.0, 1.0, 0.45, "Strong approach-speed reward toward target"),
+            "w_suction": WeightBound(0.0, 5.0, 1.8, "Suction engagement reward on random wall/ceiling suction exercises"),
+            "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty (encourages wheels & suction over constant rockets)"),
+            "w_stage": WeightBound(10.0, 100.0, 50.0, "Unused in 1-step mode (kept for compat)"),
             "w_wall_hit": WeightBound(0.0, 10.0, 1.0, "Per-step penalty for hitting walls/obstacles"),
             "w_crash": WeightBound(0.0, 20.0, 4.0, "High-speed impact crash penalty"),
             "w_scrape": WeightBound(0.0, 2.0, 0.2, "Hull scraping penalty"),
             "w_stuck": WeightBound(0.0, 8.0, 2.0, "Strong thrust-vs-acceleration stuck penalty"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
-            "w_success": WeightBound(50.0, 400.0, 250.0, "Large full-course finish bonus (+ up to +300 speed bonus)"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Large 1-step finish bonus (+ up to +288 normalized speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
-            "w_time": WeightBound(0.0, 0.20, 0.08, "Strong per-step time cost (rewards fast completion)"),
+            "w_time": WeightBound(0.0, 0.25, 0.10, "Strong per-step time cost (rewards fast completion)"),
             "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
         },
         build_world=_build_level12,
