@@ -273,16 +273,28 @@ class LevelEnv:
         return None
 
     def _assign_proc_targets(self, mask: np.ndarray) -> None:
-        """Assign each car in `mask` its own independently sampled random 3D target in level12_proc_arena."""
+        """Assign each car in `mask` ONE focused 1-step 3D exercise (distance-normalized [16, 26]m)."""
         idxs = np.nonzero(mask)[0]
         if idxs.size == 0:
             return
         islands = _get_proc_arena_islands(self.world)
         for ci in idxs:
             ci_i = int(ci)
+            # 35% of exercises spawn on top of a random floating island; 65% on the main floor
+            if islands and self._pole_rng.random() < 0.35:
+                ix, iy, iz, ihx, ihz = islands[int(self._pole_rng.integers(0, len(islands)))]
+                self.sim.pos[ci_i, 0] = float(self._pole_rng.uniform(ix - ihx * 0.55, ix + ihx * 0.55))
+                self.sim.pos[ci_i, 1] = iy + 0.72
+                self.sim.pos[ci_i, 2] = float(self._pole_rng.uniform(iz - ihz * 0.55, iz + ihz * 0.55))
+            else:
+                self.sim.pos[ci_i, 0] = float(self._pole_rng.uniform(-24.0, 24.0))
+                self.sim.pos[ci_i, 1] = 0.72
+                self.sim.pos[ci_i, 2] = float(self._pole_rng.uniform(-24.0, 24.0))
             pt = sample_proc_arena_target(islands, self.sim.pos[ci_i], self._pole_rng)
             self.sim.car_goals[ci_i, :] = pt
-            self.state.prev_dist[ci_i] = float(np.linalg.norm(self.sim.pos[ci_i] - pt))
+            d0 = float(np.linalg.norm(self.sim.pos[ci_i] - pt))
+            self.state.prev_dist[ci_i] = d0
+            self.state.prev_h_cap[ci_i] = max(10.0, d0)  # store initial distance for fair normalized speed bonus!
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
         """Set each car's active target pole (sim.car_goals) to its current gauntlet waypoint."""
@@ -1619,19 +1631,20 @@ def sample_proc_arena_target(
     car_pos: np.ndarray,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Sample one independent random 3D target >= 16m away from `car_pos` across islands/air/floor."""
+    """Sample one independent random 3D target in a balanced [16, 26]m distance band across islands/air/floor."""
     cx, cz = float(car_pos[0]), float(car_pos[2])
-    best = (16.0, 0.85, 16.0)
-    for _ in range(24):
+    best = (18.0, 0.85, 18.0)
+    best_err = 1e9
+    for _ in range(32):
         roll = float(rng.random())
-        if roll < 0.55 and islands:
+        if roll < 0.50 and islands:
             ix, iy, iz, ihx, ihz = islands[int(rng.integers(0, len(islands)))]
             pt = (
                 float(rng.uniform(ix - ihx * 0.65, ix + ihx * 0.65)),
                 iy + 0.85,
                 float(rng.uniform(iz - ihz * 0.65, iz + ihz * 0.65)),
             )
-        elif roll < 0.78:
+        elif roll < 0.75:
             pt = (
                 float(rng.uniform(-28.0, 28.0)),
                 float(rng.uniform(2.8, 7.0)),
@@ -1643,9 +1656,13 @@ def sample_proc_arena_target(
                 0.85,
                 float(rng.uniform(-28.0, 28.0)),
             )
-        if math.hypot(pt[0] - cx, pt[2] - cz) >= 16.0:
+        d = math.hypot(pt[0] - cx, pt[2] - cz)
+        if 16.0 <= d <= 26.0:
+            return np.array(pt, dtype=np.float32)
+        err = abs(d - 21.0)
+        if err < best_err:
+            best_err = err
             best = pt
-            break
     return np.array(best, dtype=np.float32)
 
 
@@ -1711,8 +1728,8 @@ def _build_level12(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
         spawn_pos_noise=1.5,
         spawn_yaw_noise=math.pi,
         goal_pos=waypoints[0],
-        goal_radius=3.8,
-        max_episode_steps=450,
+        goal_radius=3.5,
+        max_episode_steps=180,
     )
     return w, cfg
 
@@ -1752,15 +1769,11 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
     env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
 
+    # Single-target 1-step exercise: episode succeeds immediately upon reaching the 1 target!
     reached = dist <= env.config.goal_radius
-    finished = reached & (env.state.wp_idx >= n_wp - 1) & (~fell_mask) & (~belly_fail)
-    advance = reached & (env.state.wp_idx < n_wp - 1)
-
-    if np.any(advance):
-        env.state.wp_idx[advance] += 1
-        env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
-        env._assign_proc_targets(advance)
-        env.sim.sync_pole_obs()
+    finished = reached & (~fell_mask) & (~belly_fail)
+    env.state.wp_idx = np.where(finished, 1, env.state.wp_idx)
+    env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
 
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
@@ -1771,8 +1784,6 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
 
     r_prog = wt["w_progress"] * delta_dist
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit)
-    wp_spd_bonus = 25.0 * np.clip(speed / 22.0, 0.0, 1.0).astype(np.float32)
-    r_stage = (wt["w_stage"] + wp_spd_bonus) * advance.astype(np.float32)
     r_wall = -wt["w_wall_hit"] * wall_hit
     r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash)
     r_scrape = -wt["w_scrape"] * any_hull - 3.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
@@ -1781,20 +1792,22 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
         - 0.20 * idle_stall.astype(np.float32)
     )
-    time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
+    # Distance-normalized effective speed (m/s) so long/hard paths aren't penalized vs short/easy paths!
+    elapsed_s = np.maximum(env.state.sim_time, 0.5)
+    eff_speed = env.state.prev_h_cap / elapsed_s
+    speed_bonus = 120.0 * np.clip(eff_speed / 16.0, 0.0, 1.5).astype(np.float32)
     r_succ = (
-        (wt["w_success"] + 300.0 * time_rem) * finished.astype(np.float32)
-        + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+        (wt["w_success"] + speed_bonus) * finished.astype(np.float32)
+        + 40.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
     )
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_speed + r_stage + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "speed": r_speed,
-        "stage": r_stage,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
         "scrape_pen": r_scrape,
