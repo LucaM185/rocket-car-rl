@@ -546,11 +546,16 @@ def train_ppo(
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     obs_norm = RunningObsNorm(OBS_DIM)
     if resume_from is not None and resume_from.exists():
-        res_model, res_norm, _res_cfg, _res_meta = load_checkpoint(resume_from, device)
-        model.load_state_dict(res_model.state_dict())
+        res_model, res_norm, res_cfg, _res_meta = load_checkpoint(resume_from, device)
+        cfg.coord_conv = res_cfg.coord_conv
+        cfg.vision_dim = res_cfg.vision_dim
+        cfg.peri_dim = res_cfg.peri_dim
+        cfg.vision_scale = res_cfg.vision_scale
+        model = res_model
+        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
         obs_norm = res_norm
         if verbose:
-            print(f"[PPO] Resumed weights & obs_norm from {resume_from}")
+            print(f"[PPO] Resumed weights & obs_norm from {resume_from} (coord_conv={cfg.coord_conv}, vision={cfg.vision_dim}+{cfg.peri_dim})")
 
     T = cfg.rollout_steps
     N = cfg.num_cars
