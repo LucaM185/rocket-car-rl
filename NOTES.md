@@ -203,4 +203,11 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
   - **`runs/level12_proc_arena_v1`** (from scratch, `6.55M` steps / `100` upd, `4,484 sps`): climbed `ret 11.6 → 395.6 (u70) / 313.9 (u100)`; 4-unseen-worlds zero-shot `0.0%` full 6-waypoint completion, **`mean_wps = 1.30/6`**, `mean_spd = 6.4 m/s`, `wall_ticks = 1,595`.
   - **`runs/level12_proc_arena_v3_1step`** (`978b0b1`, resumed from `v1/final.pt` after switching to short `180`-step **1-target exercises** with distance-normalized `[16, 26] m` sampling and `eff_speed = init_dist / elapsed_s` speed bonus, `6.55M` steps / `100` upd, `20m33s`, `5,404 sps`):
     - Held-out `eval_sr` climbed monotonically `53.9% → 57.0% → 58.6% → 60.2% → 60.9% →` **`61.7%`** (`train_sr` peaked at **`98.0%`**, `ret = 500.5`).
-    - 4-unseen-worlds zero-shot 1-step SR: **`63.3%`** (`[59.4%, 57.8%, 70.3%, 65.6%]`, up from `v1_before = 60.9%`), `mean_spd = 6.9 m/s` (up from `6.5 m/s`). Live 3D Playground swapped onto `runs/level12_proc_arena_v3_1step/best.pt`.
+    - 4-unseen-worlds zero-shot 1-step SR: **`63.3%`** (`[59.4%, 57.8%, 70.3%, 65.6%]`, up from `v1_before = 60.9%`), `mean_spd = 6.9 m/s` (up from `6.5 m/s`).
+  - **`runs/level12_proc_arena_v5_generalist`** (`5c0ff64`, resumed from `v3_1step/best.pt` with vertical delta `w_vert = 3.5`, `r_lift`, `r_vert_park = -1.2`, 25% random wall/bridge suction exercises, `w_speed = 0.45`, and thruster fuel penalty `w_fuel = 0.12`, `7.86M` steps / `120` upd, `26m36s`, `4,993 sps`):
+    - 4-unseen-worlds multi-skill breakdown (`v3_before` → `v5_best` / `v5_final`):
+      - **Overall SR (incl. 25% suction):** `53.1% →` **`56.2%`** (`v5_best`) · `train_sr` peaked at `99.0%` (`ret = 563.9`).
+      - **`UP` (`Δy > +1.5 m`):** `74.4% →` **`80.5%` (`v5_best`) / `81.5%` (`v5_final`)** (+7.1%).
+      - **`DOWN` (`Δy < -1.5 m`):** `59.6% →` **`76.2%` (`v5_best`)** (+16.6%!).
+      - **`FLAT`:** `73.4% → 71.3%` · **Speed:** `6.7 → 6.9 / 7.0 m/s`.
+      - **Honest gaps:** **`SUCTION = 0.0%`** (ceiling/wall suction requires rolling/inverting flush `< 0.55 m` against a surface while 75% of exercises penalize tilting, and `obs` has no suction-target cue) and **`thr = 0.247 → 0.249`** (`w_fuel = 0.12` was too mild relative to `~500` return). Live 3D Playground swapped onto `runs/level12_proc_arena_v5_generalist/best.pt`.
