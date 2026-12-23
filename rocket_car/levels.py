@@ -294,6 +294,7 @@ class LevelEnv:
             self.sim.car_goals[ci_i, :] = pt
             d0 = float(np.linalg.norm(self.sim.pos[ci_i] - pt))
             self.state.prev_dist[ci_i] = d0
+            self.state.prev_vert_err[ci_i] = abs(float(pt[1]) - float(self.sim.pos[ci_i, 1]))
             self.state.prev_h_cap[ci_i] = max(10.0, d0)  # store initial distance for fair normalized speed bonus!
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
@@ -1651,11 +1652,12 @@ def sample_proc_arena_target(
                 float(rng.uniform(-28.0, 28.0)),
             )
         else:
-            pt = (
-                float(rng.uniform(-28.0, 28.0)),
-                0.85,
-                float(rng.uniform(-28.0, 28.0)),
-            )
+            tx = float(rng.uniform(-28.0, 28.0))
+            tz = float(rng.uniform(-28.0, 28.0))
+            # Avoid placing floor targets directly underneath a floating island shadow
+            if any(abs(tx - ix) <= ihx + 1.5 and abs(tz - iz) <= ihz + 1.5 for ix, _, iz, ihx, ihz in islands):
+                continue
+            pt = (tx, 0.85, tz)
         d = math.hypot(pt[0] - cx, pt[2] - cz)
         if 16.0 <= d <= 26.0:
             return np.array(pt, dtype=np.float32)
@@ -1749,8 +1751,18 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     delta_dist = np.clip(env.state.prev_dist - dist, -6.0, 6.0).astype(np.float32)
     env.state.prev_dist = dist
 
+    # Strict potential-based vertical error delta (works symmetrically UP to islands & DOWN off islands!)
+    dy = (goals[:, 1] - pos[:, 1]).astype(np.float32)
+    vert_err = np.abs(dy)
+    delta_vert = np.clip(env.state.prev_vert_err - vert_err, -3.0, 3.0).astype(np.float32)
+    env.state.prev_vert_err = vert_err
+
+    h_dist = np.hypot(diff[:, 0], diff[:, 2]).astype(np.float32)
     dir_g = diff / (dist[:, None] + 1e-4)
     approach_spd = np.clip(np.sum(vel * dir_g, axis=1), 0.0, 40.0).astype(np.float32)
+    # Zero approach-speed reward if parked horizontally near target while still far off vertically!
+    vert_blocked = (vert_err >= 1.4) & (h_dist < 6.0)
+    lift_thr_min = np.minimum(env.sim.thruster_level[:, 4], env.sim.thruster_level[:, 5])
 
     inverted = up_y < -0.25
     env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
@@ -1783,14 +1795,20 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
 
     r_prog = wt["w_progress"] * delta_dist
-    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit)
+    r_vert = wt.get("w_vert", 3.5) * delta_vert
+    # Balanced underbody lift shaping when target is ABOVE the car (+ vertical climb velocity)
+    need_up = (dy > 1.2).astype(np.float32)
+    r_lift = (0.14 * lift_thr_min * np.maximum(0.0, up_y) + 0.08 * np.clip(vel[:, 1], 0.0, 18.0)) * need_up
+    # Strong penalty for parking directly above/below target with wrong altitude!
+    r_vert_park = -1.2 * (vert_blocked & (speed < 2.5)).astype(np.float32)
+    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
     r_wall = -wt["w_wall_hit"] * wall_hit
     r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash)
     r_scrape = -wt["w_scrape"] * any_hull - 3.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
     r_stuck = (
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
-        - 0.20 * idle_stall.astype(np.float32)
+        - 0.25 * idle_stall.astype(np.float32)
     )
     # Distance-normalized effective speed (m/s) so long/hard paths aren't penalized vs short/easy paths!
     elapsed_s = np.maximum(env.state.sim_time, 0.5)
@@ -1804,9 +1822,12 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_vert_park + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
+        "vert": r_vert,
+        "lift": r_lift,
+        "vert_park": r_vert_park,
         "speed": r_speed,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
@@ -1962,6 +1983,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         objective_text="Race at maximum speed through 6 randomly generated 3D waypoints inside a procedurally generated 3D obstacle world (floating islands, walls, bridges) using vision.",
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.8, "Delta-distance progress to active random 3D waypoint"),
+            "w_vert": WeightBound(0.5, 8.0, 3.5, "Potential-based vertical altitude delta reward (UP & DOWN)"),
             "w_speed": WeightBound(0.0, 0.8, 0.30, "High approach-speed reward toward target"),
             "w_stage": WeightBound(10.0, 100.0, 50.0, "Bonus per random 3D waypoint reached (+ speed bonus)"),
             "w_wall_hit": WeightBound(0.0, 10.0, 1.0, "Per-step penalty for hitting walls/obstacles"),
