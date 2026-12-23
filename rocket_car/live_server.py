@@ -275,6 +275,9 @@ async def run_server(
         "bounds": [-35, 35, -2, 20, -35, 35],
         "gauntlet_wps": None,
         "gauntlet_idx": None,
+        "proc_wps": None,
+        "proc_wp_idx": 0,
+        "proc_wp_cooldown": 0,
         "stuck_ticks": None,
         "sim_dt": 1.0 / 30.0,
     }
@@ -320,11 +323,17 @@ async def run_server(
             bounds = _compute_world_bounds(world)
             gauntlet_wps = None
             gauntlet_idx = np.zeros(n_cars, dtype=np.int32)
+            proc_wps = None
             if lvl == "level10_gauntlet":
                 from .levels import _get_gauntlet_course
                 gauntlet_wps = _get_gauntlet_course().waypoints
                 wp0 = np.array(gauntlet_wps[0].pos, dtype=np.float32)
                 sim.car_goals[:, :] = wp0[None, :]
+                sim.sync_pole_obs()
+            elif lvl == "level12_proc_arena":
+                from .levels import _generate_proc_arena_waypoints
+                proc_wps = [np.array(p, dtype=np.float32) for p in _generate_proc_arena_waypoints(world, rng)]
+                sim.car_goals[:, :] = proc_wps[0][None, :]
                 sim.sync_pole_obs()
             init_pkt = _make_init_packet(sim, "ai" if model_obj is not None else "manual", lvl, n_cars, bounds)
         state["level"] = lvl
@@ -336,6 +345,9 @@ async def run_server(
         state["bounds"] = bounds
         state["gauntlet_wps"] = gauntlet_wps
         state["gauntlet_idx"] = gauntlet_idx
+        state["proc_wps"] = proc_wps
+        state["proc_wp_idx"] = 0
+        state["proc_wp_cooldown"] = 0
         state["stuck_ticks"] = np.zeros(n_cars, dtype=np.int32)
         state["manual_pole_active"] = False
         state["manual_pole_pos"] = None
@@ -361,7 +373,10 @@ async def run_server(
             elif state["level"] == "level12_proc_arena":
                 from .levels import randomize_proc_arena
                 wps = randomize_proc_arena(sim.world, sim._geom, rng, 0.0)
-                sim.car_goals[:, :] = np.array(wps[0], dtype=np.float32)[None, :]
+                state["proc_wps"] = [np.array(p, dtype=np.float32) for p in wps]
+                state["proc_wp_idx"] = 0
+                state["proc_wp_cooldown"] = 0
+                sim.car_goals[:, :] = state["proc_wps"][0][None, :]
                 init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
@@ -664,6 +679,20 @@ async def run_server(
                             sim.car_goals[i, :] = m_pole
                             changed = True
 
+            # Dynamic moving target pole for level12_proc_arena: advances whenever any car reaches it (or every 8s)!
+            pwps = state.get("proc_wps")
+            if pwps is not None and not state["manual_pole_active"]:
+                state["proc_wp_cooldown"] = int(state.get("proc_wp_cooldown", 0)) + 1
+                cur_goal = pwps[int(state["proc_wp_idx"]) % len(pwps)]
+                dists_sq = np.sum((sim.pos - cur_goal[None, :]) ** 2, axis=1)
+                hit_any = bool(np.any(dists_sq <= 3.8 * 3.8))
+                if (hit_any and state["proc_wp_cooldown"] >= 15) or state["proc_wp_cooldown"] >= 240:
+                    state["proc_wp_idx"] = (int(state["proc_wp_idx"]) + 1) % len(pwps)
+                    state["proc_wp_cooldown"] = 0
+                    nxt_goal = pwps[state["proc_wp_idx"]]
+                    sim.car_goals[:, :] = nxt_goal[None, :]
+                    changed = True
+
             # Watchdog in live AI mode: respawn cars that fall deep into the void or stay wedged >5s
             if state["active_mode"] == "ai" and state["stuck_ticks"] is not None:
                 st = state["stuck_ticks"]
@@ -773,8 +802,12 @@ async def run_server(
                         if lvl == "level12_proc_arena":
                             from .levels import randomize_proc_arena
                             wps = randomize_proc_arena(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            state["proc_wps"] = [np.array(p, dtype=np.float32) for p in wps]
+                            state["proc_wp_idx"] = 0
+                            state["proc_wp_cooldown"] = 0
+                            state["manual_pole_active"] = False
                             state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
-                            state["sim"].car_goals[:, :] = np.array(wps[0], dtype=np.float32)[None, :]
+                            state["sim"].car_goals[:, :] = state["proc_wps"][0][None, :]
                             state["sim"].sync_pole_obs()
                             init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
                             state["last_init_pkt"] = init_pkt
