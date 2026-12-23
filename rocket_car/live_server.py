@@ -331,12 +331,10 @@ async def run_server(
                 sim.car_goals[:, :] = wp0[None, :]
                 sim.sync_pole_obs()
             elif lvl == "level12_proc_arena":
-                from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, sample_proc_arena_target
+                from .levels import _get_proc_arena_islands, sample_proc_arena_target
                 islands = _get_proc_arena_islands(world)
-                suc_spots = _get_proc_arena_suction_spots(world)
-                for ci in range(n_cars):
-                    pt, _ = sample_proc_arena_target(islands, sim.pos[ci], rng, suction_spots=suc_spots)
-                    sim.car_goals[ci, :] = pt
+                pt, _ = sample_proc_arena_target(islands, sim.pos[0], rng, suction_spots=None)
+                sim.car_goals[:, :] = pt[None, :]
                 sim.sync_pole_obs()
             init_pkt = _make_init_packet(sim, "ai" if model_obj is not None else "manual", lvl, n_cars, bounds)
         state["level"] = lvl
@@ -374,13 +372,12 @@ async def run_server(
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
             elif state["level"] == "level12_proc_arena":
-                from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, randomize_proc_arena, sample_proc_arena_target
+                from .levels import _get_proc_arena_islands, randomize_proc_arena, sample_proc_arena_target
                 randomize_proc_arena(sim.world, sim._geom, rng, 0.0)
                 islands = _get_proc_arena_islands(sim.world)
-                suc_spots = _get_proc_arena_suction_spots(sim.world)
-                for ci in range(sim.num_cars):
-                    pt, _ = sample_proc_arena_target(islands, sim.pos[ci], rng, suction_spots=suc_spots)
-                    sim.car_goals[ci, :] = pt
+                pt, _ = sample_proc_arena_target(islands, sim.pos[0], rng, suction_spots=None)
+                sim.car_goals[:, :] = pt[None, :]
+                state["proc_wp_cooldown"] = 0
                 init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
@@ -683,18 +680,20 @@ async def run_server(
                             sim.car_goals[i, :] = m_pole
                             changed = True
 
-            # Independent per-car random 3D targets in level12_proc_arena (Car 0's pole shown in 3D)
+            # Shared visible target pole in live 3D Playground for level12_proc_arena
+            # (training still uses 1,024 independent per-car targets; in 3D live view all 50 cars race to the visible blue pole!)
             if state["level"] == "level12_proc_arena" and not state["manual_pole_active"]:
-                dists_sq = np.sum((sim.pos - sim.car_goals) ** 2, axis=1)
-                hit_idxs = np.nonzero(dists_sq <= 3.8 * 3.8)[0]
-                if hit_idxs.size > 0:
-                    from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, sample_proc_arena_target
+                state["proc_wp_cooldown"] = int(state.get("proc_wp_cooldown", 0)) + 1
+                cur_goal = sim.car_goals[0]
+                dists_sq = np.sum((sim.pos - cur_goal[None, :]) ** 2, axis=1)
+                n_hit = int(np.sum(dists_sq <= 3.8 * 3.8))
+                # Relocate once a wave of cars reaches the pole (or after 10s) so you see all 50 cars swarm & pivot together!
+                if (n_hit >= min(5, sim.num_cars) and state["proc_wp_cooldown"] >= 45) or state["proc_wp_cooldown"] >= 300:
+                    from .levels import _get_proc_arena_islands, sample_proc_arena_target
                     islands = _get_proc_arena_islands(sim.world)
-                    suc_spots = _get_proc_arena_suction_spots(sim.world)
-                    for ci in hit_idxs:
-                        ci_i = int(ci)
-                        pt, _ = sample_proc_arena_target(islands, sim.pos[ci_i], rng, suction_spots=suc_spots)
-                        sim.car_goals[ci_i, :] = pt
+                    pt, _ = sample_proc_arena_target(islands, cur_goal, rng, suction_spots=None)
+                    sim.car_goals[:, :] = pt[None, :]
+                    state["proc_wp_cooldown"] = 0
                     changed = True
 
             # Watchdog in live AI mode: respawn cars that fall deep into the void or stay wedged >5s
@@ -804,15 +803,14 @@ async def run_server(
                             broadcast_threadsafe(init_pkt)
                             continue
                         if lvl == "level12_proc_arena":
-                            from .levels import _get_proc_arena_islands, _get_proc_arena_suction_spots, randomize_proc_arena, sample_proc_arena_target
+                            from .levels import _get_proc_arena_islands, randomize_proc_arena, sample_proc_arena_target
                             randomize_proc_arena(state["sim"].world, state["sim"]._geom, rng, 0.0)
                             state["manual_pole_active"] = False
+                            state["proc_wp_cooldown"] = 0
                             state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
                             islands = _get_proc_arena_islands(state["sim"].world)
-                            suc_spots = _get_proc_arena_suction_spots(state["sim"].world)
-                            for ci in range(state["sim"].num_cars):
-                                pt, _ = sample_proc_arena_target(islands, state["sim"].pos[ci], rng, suction_spots=suc_spots)
-                                state["sim"].car_goals[ci, :] = pt
+                            pt, _ = sample_proc_arena_target(islands, state["sim"].pos[0], rng, suction_spots=None)
+                            state["sim"].car_goals[:, :] = pt[None, :]
                             state["sim"].sync_pole_obs()
                             init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
                             state["last_init_pkt"] = init_pkt
