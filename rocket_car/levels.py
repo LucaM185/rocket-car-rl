@@ -254,10 +254,8 @@ class LevelEnv:
             if self.vision_holes is not None:
                 h0 = self.vision_holes[0]
                 self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - h0[None, :], axis=1).astype(np.float32)
-        if self.level_name == "level12_proc_arena" and self.proc_waypoints is not None:
-            wp0 = self.proc_waypoints[0]
-            self.sim.car_goals[:, :] = wp0[None, :]
-            self.state.prev_dist[:] = np.linalg.norm(self.sim.pos - wp0[None, :], axis=1).astype(np.float32)
+        if self.level_name == "level12_proc_arena":
+            self._assign_proc_targets(all_mask)
             self.sim.sync_pole_obs()
         return obs
 
@@ -273,6 +271,18 @@ class LevelEnv:
             self.proc_waypoints = np.array(wps, dtype=np.float32)
             return self.reset()
         return None
+
+    def _assign_proc_targets(self, mask: np.ndarray) -> None:
+        """Assign each car in `mask` its own independently sampled random 3D target in level12_proc_arena."""
+        idxs = np.nonzero(mask)[0]
+        if idxs.size == 0:
+            return
+        islands = _get_proc_arena_islands(self.world)
+        for ci in idxs:
+            ci_i = int(ci)
+            pt = sample_proc_arena_target(islands, self.sim.pos[ci_i], self._pole_rng)
+            self.sim.car_goals[ci_i, :] = pt
+            self.state.prev_dist[ci_i] = float(np.linalg.norm(self.sim.pos[ci_i] - pt))
 
     def _sync_gauntlet_waypoints(self, mask: np.ndarray | None = None) -> None:
         """Set each car's active target pole (sim.car_goals) to its current gauntlet waypoint."""
@@ -497,10 +507,8 @@ class LevelEnv:
         self.sim.obs[idxs, 43:50] = 0.0
 
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
-        if self.level_name == "level12_proc_arena" and self.proc_waypoints is not None:
-            wp0 = self.proc_waypoints[0]
-            self.sim.car_goals[idxs, :] = wp0[None, :]
-            self.state.prev_dist[idxs] = np.linalg.norm(self.sim.pos[idxs] - wp0[None, :], axis=1).astype(np.float32)
+        if self.level_name == "level12_proc_arena":
+            self._assign_proc_targets(mask)
             self.sim.sync_pole_obs()
         if self.level_name == "level10_gauntlet":
             self._sync_gauntlet_waypoints(mask)
@@ -1597,6 +1605,50 @@ def _sample_proc_arena_boxes(
     return boxes, waypoints
 
 
+def _get_proc_arena_islands(world: WorldGeometry) -> list[tuple[float, float, float, float, float]]:
+    """Extract (cx, top_y, cz, hx, hz) for the 6 procedural floating islands (boxes 5..10)."""
+    islands: list[tuple[float, float, float, float, float]] = []
+    for idx in range(5, min(5 + _PA_N_ISLANDS, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        islands.append((float(c[0]), float(c[1] + h[1]), float(c[2]), float(h[0]), float(h[2])))
+    return islands
+
+
+def sample_proc_arena_target(
+    islands: list[tuple[float, float, float, float, float]],
+    car_pos: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Sample one independent random 3D target >= 16m away from `car_pos` across islands/air/floor."""
+    cx, cz = float(car_pos[0]), float(car_pos[2])
+    best = (16.0, 0.85, 16.0)
+    for _ in range(24):
+        roll = float(rng.random())
+        if roll < 0.55 and islands:
+            ix, iy, iz, ihx, ihz = islands[int(rng.integers(0, len(islands)))]
+            pt = (
+                float(rng.uniform(ix - ihx * 0.65, ix + ihx * 0.65)),
+                iy + 0.85,
+                float(rng.uniform(iz - ihz * 0.65, iz + ihz * 0.65)),
+            )
+        elif roll < 0.78:
+            pt = (
+                float(rng.uniform(-28.0, 28.0)),
+                float(rng.uniform(2.8, 7.0)),
+                float(rng.uniform(-28.0, 28.0)),
+            )
+        else:
+            pt = (
+                float(rng.uniform(-28.0, 28.0)),
+                0.85,
+                float(rng.uniform(-28.0, 28.0)),
+            )
+        if math.hypot(pt[0] - cx, pt[2] - cz) >= 16.0:
+            best = pt
+            break
+    return np.array(best, dtype=np.float32)
+
+
 def _generate_proc_arena_waypoints(world: WorldGeometry, rng: np.random.Generator) -> list[tuple[float, float, float]]:
     """Sample 6 random 3D waypoints compatible with existing proc arena boxes."""
     islands = []
@@ -1673,8 +1725,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     up_y = _body_up_y(quat)
     speed = np.linalg.norm(vel, axis=1).astype(np.float32)
 
-    wps = env.proc_waypoints
-    n_wp = len(wps) if wps is not None else 1
+    n_wp = _PA_N_WAYPOINTS
     goals = env.sim.car_goals
     diff = goals - pos
     dist = np.linalg.norm(diff, axis=1).astype(np.float32)
@@ -1705,14 +1756,10 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     finished = reached & (env.state.wp_idx >= n_wp - 1) & (~fell_mask) & (~belly_fail)
     advance = reached & (env.state.wp_idx < n_wp - 1)
 
-    if np.any(advance) and wps is not None:
+    if np.any(advance):
         env.state.wp_idx[advance] += 1
         env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
-        a_idx = np.nonzero(advance)[0]
-        for ci in a_idx:
-            wi = min(int(env.state.wp_idx[ci]), n_wp - 1)
-            env.sim.car_goals[ci, :] = wps[wi]
-            env.state.prev_dist[ci] = float(np.linalg.norm(pos[ci] - wps[wi]))
+        env._assign_proc_targets(advance)
         env.sim.sync_pole_obs()
 
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
