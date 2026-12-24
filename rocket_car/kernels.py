@@ -43,6 +43,8 @@ F_OBB_HZ = np.float32(2.15)
 F_OBB_CY = np.float32(0.185)
 F_SAT_EPS = np.float32(1e-5)
 F_SAT_PAD = np.float32(0.002)
+F_AA_THRESH = np.float32(0.9999)
+F_INV_BIG = np.float32(1e12)
 
 
 @njit(fastmath=FASTMATH, cache=True, inline="always")
@@ -1856,6 +1858,184 @@ def step_kernel(
 
 
 @njit(parallel=True, fastmath=FASTMATH, cache=True)
+def _lidar_batch_kernel(
+    pos, quat,
+    ray_dirs, max_dist,
+    box_center, box_half, box_rot,
+    arc_center, arc_rot, arc_params, arc_bsphere,
+    out,
+):
+    """Fast parallel Lidar raycast with per-car distance culling + branchless AABB slabs."""
+    n = pos.shape[0]
+    n_rays = ray_dirs.shape[0]
+    n_boxes = box_center.shape[0]
+    n_arcs = arc_center.shape[0]
+    inv_max = F1 / max_dist
+    max_d2 = max_dist * max_dist
+
+    box_is_aa = np.empty(n_boxes, dtype=np.uint8)
+    for b in range(n_boxes):
+        if (
+            box_rot[b, 0] > F_AA_THRESH
+            and box_rot[b, 4] > F_AA_THRESH
+            and box_rot[b, 8] > F_AA_THRESH
+        ):
+            box_is_aa[b] = np.uint8(1)
+        else:
+            box_is_aa[b] = np.uint8(0)
+
+    # Preallocate scratch buffers once outside prange (zero mallocs inside parallel loop)
+    aa_bounds = np.empty((n, max(1, n_boxes), 6), dtype=np.float32)
+    obb_idx = np.empty((n, max(1, n_boxes)), dtype=np.int32)
+    arc_idx = np.empty((n, max(1, n_arcs)), dtype=np.int32)
+
+    for i in prange(n):
+        px = pos[i, 0]
+        py = pos[i, 1]
+        pz = pos[i, 2]
+        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(
+            quat[i, 0], quat[i, 1], quat[i, 2], quat[i, 3]
+        )
+
+        # 1. Per-car box culling + relative AABB bounds precomputation (once per car)
+        n_aa = np.int32(0)
+        n_obb = np.int32(0)
+        for b in range(n_boxes):
+            cx = box_center[b, 0]
+            cy = box_center[b, 1]
+            cz = box_center[b, 2]
+            hx = box_half[b, 0]
+            hy = box_half[b, 1]
+            hz = box_half[b, 2]
+            if box_is_aa[b] == np.uint8(1):
+                dx = np.abs(px - cx) - hx
+                dy = np.abs(py - cy) - hy
+                dz = np.abs(pz - cz) - hz
+                if dx < F0:
+                    dx = F0
+                if dy < F0:
+                    dy = F0
+                if dz < F0:
+                    dz = F0
+                if dx * dx + dy * dy + dz * dz < max_d2:
+                    aa_bounds[i, n_aa, 0] = (cx - hx) - px
+                    aa_bounds[i, n_aa, 1] = (cx + hx) - px
+                    aa_bounds[i, n_aa, 2] = (cy - hy) - py
+                    aa_bounds[i, n_aa, 3] = (cy + hy) - py
+                    aa_bounds[i, n_aa, 4] = (cz - hz) - pz
+                    aa_bounds[i, n_aa, 5] = (cz + hz) - pz
+                    n_aa += np.int32(1)
+            else:
+                rx = px - cx
+                ry = py - cy
+                rz = pz - cz
+                r_lim = max_dist + np.sqrt(hx * hx + hy * hy + hz * hz)
+                if rx * rx + ry * ry + rz * rz < r_lim * r_lim:
+                    obb_idx[i, n_obb] = np.int32(b)
+                    n_obb += np.int32(1)
+
+        # 2. Per-car arc bounding-sphere cull
+        n_act_arcs = np.int32(0)
+        for a in range(n_arcs):
+            rx = arc_bsphere[a, 0] - px
+            ry = arc_bsphere[a, 1] - py
+            rz = arc_bsphere[a, 2] - pz
+            r_lim = max_dist + arc_bsphere[a, 3]
+            if rx * rx + ry * ry + rz * rz < r_lim * r_lim:
+                arc_idx[i, n_act_arcs] = np.int32(a)
+                n_act_arcs += np.int32(1)
+
+        # 3. Cast all rays for this car using precomputed inverse directions + AABB slabs
+        for r_idx in range(n_rays):
+            bdx = ray_dirs[r_idx, 0]
+            bdy = ray_dirs[r_idx, 1]
+            bdz = ray_dirs[r_idx, 2]
+            wdx = r00 * bdx + r01 * bdy + r02 * bdz
+            wdy = r10 * bdx + r11 * bdy + r12 * bdz
+            wdz = r20 * bdx + r21 * bdy + r22 * bdz
+
+            inv_dx = F1 / wdx if np.abs(wdx) >= EPS else F_INV_BIG
+            inv_dy = F1 / wdy if np.abs(wdy) >= EPS else F_INV_BIG
+            inv_dz = F1 / wdz if np.abs(wdz) >= EPS else F_INV_BIG
+
+            best_t = max_dist
+
+            # Fast axis-aligned boxes (zero divisions, zero matrix multiplies!)
+            for k in range(n_aa):
+                tx1 = aa_bounds[i, k, 0] * inv_dx
+                tx2 = aa_bounds[i, k, 1] * inv_dx
+                if tx1 < tx2:
+                    tmin = tx1
+                    tmax = tx2
+                else:
+                    tmin = tx2
+                    tmax = tx1
+
+                ty1 = aa_bounds[i, k, 2] * inv_dy
+                ty2 = aa_bounds[i, k, 3] * inv_dy
+                if ty1 < ty2:
+                    if ty1 > tmin:
+                        tmin = ty1
+                    if ty2 < tmax:
+                        tmax = ty2
+                else:
+                    if ty2 > tmin:
+                        tmin = ty2
+                    if ty1 < tmax:
+                        tmax = ty1
+
+                if tmax < tmin or tmin >= best_t:
+                    continue
+
+                tz1 = aa_bounds[i, k, 4] * inv_dz
+                tz2 = aa_bounds[i, k, 5] * inv_dz
+                if tz1 < tz2:
+                    if tz1 > tmin:
+                        tmin = tz1
+                    if tz2 < tmax:
+                        tmax = tz2
+                else:
+                    if tz2 > tmin:
+                        tmin = tz2
+                    if tz1 < tmax:
+                        tmax = tz1
+
+                if tmax >= tmin and tmin >= F0 and tmin < best_t:
+                    best_t = tmin
+
+            # Rotated OBBs (fallback to exact _ray_box)
+            for k in range(n_obb):
+                b = obb_idx[i, k]
+                t, _, _, _ = _ray_box(
+                    px, py, pz, wdx, wdy, wdz, best_t,
+                    box_center[b, 0], box_center[b, 1], box_center[b, 2],
+                    box_half[b, 0], box_half[b, 1], box_half[b, 2],
+                    box_rot[b],
+                )
+                if t < best_t:
+                    best_t = t
+
+            # Active cylindrical arcs (with ray-sphere quick reject)
+            for k in range(n_act_arcs):
+                a = arc_idx[i, k]
+                if _ray_hits_sphere(
+                    px, py, pz, wdx, wdy, wdz, best_t,
+                    arc_bsphere[a, 0], arc_bsphere[a, 1], arc_bsphere[a, 2], arc_bsphere[a, 3],
+                ):
+                    t, _, _, _ = _ray_arc(
+                        px, py, pz, wdx, wdy, wdz, best_t,
+                        arc_center[a, 0], arc_center[a, 1], arc_center[a, 2],
+                        arc_rot[a], arc_params[a],
+                    )
+                    if t < best_t:
+                        best_t = t
+
+            if best_t < max_dist:
+                out[i, r_idx] = best_t * inv_max
+            else:
+                out[i, r_idx] = F1
+
+
 def lidar_kernel(
     pos, quat,
     lidar_ray_dirs, lidar_max_dist,
@@ -1863,43 +2043,16 @@ def lidar_kernel(
     arc_center, arc_rot, arc_params, arc_bsphere,
     lidar_out,
 ):
-    """Cast 16x16=256 long-range forward laser rays per car into float32[N, 256] in [0, 1].
-
-    Separate parallel kernel so `step_kernel` does not need recompilation.
-    """
-    n = pos.shape[0]
-    n_rays = lidar_ray_dirs.shape[0]
-    inv_max = F1 / lidar_max_dist
-
-    for i in prange(n):
-        px = pos[i, 0]
-        py = pos[i, 1]
-        pz = pos[i, 2]
-        qw = quat[i, 0]
-        qx = quat[i, 1]
-        qy = quat[i, 2]
-        qz = quat[i, 3]
-        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(qw, qx, qy, qz)
-
-        for r_idx in range(n_rays):
-            bdx = lidar_ray_dirs[r_idx, 0]
-            bdy = lidar_ray_dirs[r_idx, 1]
-            bdz = lidar_ray_dirs[r_idx, 2]
-            wdx = r00 * bdx + r01 * bdy + r02 * bdz
-            wdy = r10 * bdx + r11 * bdy + r12 * bdz
-            wdz = r20 * bdx + r21 * bdy + r22 * bdz
-            t, _, _, _ = _raycast_world(
-                px, py, pz, wdx, wdy, wdz, lidar_max_dist,
-                box_center, box_half, box_rot,
-                arc_center, arc_rot, arc_params, arc_bsphere,
-            )
-            if t < lidar_max_dist:
-                lidar_out[i, r_idx] = t * inv_max
-            else:
-                lidar_out[i, r_idx] = F1
+    """Cast 16x16=256 long-range forward laser rays per car into float32[N, 256] in [0, 1]."""
+    _lidar_batch_kernel(
+        pos, quat,
+        lidar_ray_dirs, lidar_max_dist,
+        box_center, box_half, box_rot,
+        arc_center, arc_rot, arc_params, arc_bsphere,
+        lidar_out,
+    )
 
 
-@njit(parallel=True, fastmath=FASTMATH, cache=True)
 def peri_lidar_kernel(
     pos, quat,
     peri_ray_dirs, peri_max_dist,
@@ -1907,37 +2060,11 @@ def peri_lidar_kernel(
     arc_center, arc_rot, arc_params, arc_bsphere,
     peri_out,
 ):
-    """Cast 360-degree peripheral laser grid (48x12=576 rays, ~1/3 fovea res) into float32[N, 576].
-
-    Separate parallel kernel so `step_kernel` and `lidar_kernel` are never recompiled.
-    """
-    n = pos.shape[0]
-    n_rays = peri_ray_dirs.shape[0]
-    inv_max = F1 / peri_max_dist
-
-    for i in prange(n):
-        px = pos[i, 0]
-        py = pos[i, 1]
-        pz = pos[i, 2]
-        qw = quat[i, 0]
-        qx = quat[i, 1]
-        qy = quat[i, 2]
-        qz = quat[i, 3]
-        r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_mat(qw, qx, qy, qz)
-
-        for r_idx in range(n_rays):
-            bdx = peri_ray_dirs[r_idx, 0]
-            bdy = peri_ray_dirs[r_idx, 1]
-            bdz = peri_ray_dirs[r_idx, 2]
-            wdx = r00 * bdx + r01 * bdy + r02 * bdz
-            wdy = r10 * bdx + r11 * bdy + r12 * bdz
-            wdz = r20 * bdx + r21 * bdy + r22 * bdz
-            t, _, _, _ = _raycast_world(
-                px, py, pz, wdx, wdy, wdz, peri_max_dist,
-                box_center, box_half, box_rot,
-                arc_center, arc_rot, arc_params, arc_bsphere,
-            )
-            if t < peri_max_dist:
-                peri_out[i, r_idx] = t * inv_max
-            else:
-                peri_out[i, r_idx] = F1
+    """Cast 360-degree peripheral laser grid (48x12=576 rays, ~1/3 fovea res) into float32[N, 576]."""
+    _lidar_batch_kernel(
+        pos, quat,
+        peri_ray_dirs, peri_max_dist,
+        box_center, box_half, box_rot,
+        arc_center, arc_rot, arc_params, arc_bsphere,
+        peri_out,
+    )

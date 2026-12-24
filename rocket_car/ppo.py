@@ -162,8 +162,62 @@ class PeriVisionEncoder(nn.Module):
         return self.head(x)
 
 
+class MinGRUBlock(nn.Module):
+    """Minimal Gated Recurrent Unit (MinGRU) for fast sequential memory in RL.
+
+    Update: z_t = sigmoid(W_z x_t), h_tilde_t = tanh(W_h x_t),
+            h_t = (1 - z_t) * h_{t-1} + z_t * h_tilde_t.
+    Computes all gate projections in one batched GEMM across sequence chunks.
+    """
+
+    def __init__(self, in_dim: int, mem_dim: int = 128) -> None:
+        super().__init__()
+        self.mem_dim = int(mem_dim)
+        self.proj = nn.Linear(in_dim, 2 * self.mem_dim)
+        self.norm = nn.LayerNorm(self.mem_dim)
+        nn.init.orthogonal_(self.proj.weight, gain=1.0)
+        nn.init.zeros_(self.proj.bias)
+        # Negative gate bias (~sigmoid(-1.5)=0.18) gives a multi-step memory horizon at init
+        with torch.no_grad():
+            self.proj.bias[: self.mem_dim].fill_(-1.5)
+
+    def step(self, x: torch.Tensor, h: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-step update: returns (normed_h_out, raw_h_next)."""
+        if h is None:
+            h = torch.zeros(x.shape[0], self.mem_dim, device=x.device, dtype=x.dtype)
+        zh = self.proj(x)
+        z, h_tilde = zh.chunk(2, dim=-1)
+        z = torch.sigmoid(z)
+        h_tilde = torch.tanh(h_tilde)
+        h_next = (1.0 - z) * h + z * h_tilde
+        return self.norm(h_next), h_next
+
+    def forward_seq(
+        self,
+        x_seq: torch.Tensor,
+        h0: torch.Tensor,
+        done_seq: torch.Tensor,
+    ) -> torch.Tensor:
+        """Batched sequence scan over [B, L, in_dim] with exact per-step episode done resets."""
+        B, L, _ = x_seq.shape
+        zh = self.proj(x_seq)
+        z, h_tilde = zh.chunk(2, dim=-1)
+        z = torch.sigmoid(z)
+        h_tilde = torch.tanh(h_tilde)
+        not_done = (1.0 - done_seq.to(dtype=x_seq.dtype)).unsqueeze(-1)  # [B, L, 1]
+
+        h = h0.to(dtype=x_seq.dtype)
+        outs: list[torch.Tensor] = []
+        for t in range(L):
+            h = (1.0 - z[:, t]) * h + z[:, t] * h_tilde[:, t]
+            outs.append(h)
+            h = h * not_done[:, t]
+        h_seq = torch.stack(outs, dim=1)  # [B, L, mem_dim]
+        return self.norm(h_seq)
+
+
 class ActorCritic(nn.Module):
-    """Separate 2x256 tanh MLPs fed by state + fovea CNN (16) + 360-deg peripheral CNN (16)."""
+    """Separate 2x256 tanh MLPs fed by state + fovea CNN + 360-deg peripheral CNN (+ optional MinGRU memory)."""
 
     def __init__(
         self,
@@ -176,6 +230,8 @@ class ActorCritic(nn.Module):
         peri_dim: int = PERI_FEAT_DIM,
         coord_conv: bool = False,
         vision_scale: float = 1.0,
+        use_memory: bool = False,
+        mem_dim: int = 128,
     ) -> None:
         super().__init__()
         self.use_vision = bool(use_vision)
@@ -184,9 +240,13 @@ class ActorCritic(nn.Module):
         self.peri_dim = int(peri_dim) if self.use_peri else 0
         self.coord_conv = bool(coord_conv)
         self.vision_scale = float(vision_scale)
+        self.use_memory = bool(use_memory)
+        self.mem_dim = int(mem_dim) if self.use_memory else 0
         self.vision = VisionEncoder(vision_dim, coord_conv=self.coord_conv) if self.use_vision else None
         self.peri = PeriVisionEncoder(peri_dim) if self.use_peri else None
-        in_dim = obs_dim + self.vision_dim + self.peri_dim
+        base_in_dim = obs_dim + self.vision_dim + self.peri_dim
+        self.mingru = MinGRUBlock(base_in_dim, self.mem_dim) if self.use_memory else None
+        in_dim = base_in_dim + self.mem_dim
 
         self.actor = nn.Sequential(
             nn.Linear(in_dim, hidden),
@@ -211,6 +271,11 @@ class ActorCritic(nn.Module):
             _ortho_init(m, gain=1.41421356)
         _ortho_init(self.critic[-1], gain=1.0)
 
+    def init_hidden(self, batch_size: int, device: torch.device) -> torch.Tensor | None:
+        if not self.use_memory:
+            return None
+        return torch.zeros(batch_size, self.mem_dim, device=device, dtype=torch.float32)
+
     def _fuse(
         self,
         obs: torch.Tensor,
@@ -232,8 +297,28 @@ class ActorCritic(nn.Module):
                 parts.append(pf * self.vision_scale if self.vision_scale != 1.0 else pf)
         return torch.cat(parts, dim=-1) if len(parts) > 1 else obs
 
-    def value(self, obs: torch.Tensor, lidar: torch.Tensor | None = None, peri: torch.Tensor | None = None) -> torch.Tensor:
-        return self.critic(self._fuse(obs, lidar, peri)).squeeze(-1)
+    def _step_features(
+        self,
+        obs: torch.Tensor,
+        lidar: torch.Tensor | None = None,
+        peri: torch.Tensor | None = None,
+        h_state: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        base = self._fuse(obs, lidar, peri)
+        if self.use_memory and self.mingru is not None:
+            h_out, h_next = self.mingru.step(base, h_state)
+            return torch.cat([base, h_out], dim=-1), h_next
+        return base, None
+
+    def value(
+        self,
+        obs: torch.Tensor,
+        lidar: torch.Tensor | None = None,
+        peri: torch.Tensor | None = None,
+        h_state: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x, _ = self._step_features(obs, lidar, peri, h_state)
+        return self.critic(x).squeeze(-1)
 
     def act(
         self,
@@ -241,17 +326,20 @@ class ActorCritic(nn.Module):
         lidar: torch.Tensor | None = None,
         deterministic: bool = False,
         peri: torch.Tensor | None = None,
+        h_state: torch.Tensor | None = None,
+        return_h: bool = False,
     ):
-        x = self._fuse(obs, lidar, peri)
+        x, h_next = self._step_features(obs, lidar, peri, h_state)
         mean = self.actor(x)
         std = torch.exp(self.log_std.clamp(-4.0, 1.0))
         if deterministic:
-            return mean.clamp(-1.0, 1.0), None, self.critic(x).squeeze(-1)
+            out = (mean.clamp(-1.0, 1.0), None, self.critic(x).squeeze(-1))
+            return (*out, h_next) if return_h else out
         dist = Normal(mean, std)
         raw_act = dist.sample()
         logp = dist.log_prob(raw_act).sum(dim=-1)
         val = self.critic(x).squeeze(-1)
-        return raw_act, logp, val
+        return (raw_act, logp, val, h_next) if return_h else (raw_act, logp, val)
 
     def evaluate_actions(
         self,
@@ -259,14 +347,38 @@ class ActorCritic(nn.Module):
         raw_act: torch.Tensor,
         lidar: torch.Tensor | None = None,
         peri: torch.Tensor | None = None,
+        h0: torch.Tensor | None = None,
+        done_seq: torch.Tensor | None = None,
     ):
-        x = self._fuse(obs, lidar, peri)
-        mean = self.actor(x)
-        std = torch.exp(self.log_std.clamp(-4.0, 1.0))
+        if self.use_memory and self.mingru is not None and obs.ndim == 3:
+            # Sequence chunk mode: [B, L, ...]
+            B, L, _ = obs.shape
+            flat_o = obs.reshape(B * L, -1)
+            flat_l = lidar.reshape(B * L, -1) if lidar is not None else None
+            flat_p = peri.reshape(B * L, -1) if peri is not None else None
+            base = self._fuse(flat_o, flat_l, flat_p).reshape(B, L, -1)
+            if h0 is None:
+                h0 = torch.zeros(B, self.mem_dim, device=obs.device, dtype=base.dtype)
+            if done_seq is None:
+                done_seq = torch.zeros(B, L, device=obs.device, dtype=base.dtype)
+            h_seq = self.mingru.forward_seq(base, h0, done_seq)
+            x = torch.cat([base, h_seq], dim=-1).reshape(B * L, -1)
+            flat_act = raw_act.reshape(B * L, -1)
+            mean = self.actor(x).float()
+            std = torch.exp(self.log_std.clamp(-4.0, 1.0)).float()
+            dist = Normal(mean, std)
+            logp = dist.log_prob(flat_act.float()).sum(dim=-1).reshape(B, L)
+            ent = dist.entropy().sum(dim=-1).reshape(B, L)
+            val = self.critic(x).squeeze(-1).float().reshape(B, L)
+            return logp, ent, val
+
+        x, _ = self._step_features(obs, lidar, peri, h0)
+        mean = self.actor(x).float()
+        std = torch.exp(self.log_std.clamp(-4.0, 1.0)).float()
         dist = Normal(mean, std)
-        logp = dist.log_prob(raw_act).sum(dim=-1)
+        logp = dist.log_prob(raw_act.float()).sum(dim=-1)
         ent = dist.entropy().sum(dim=-1)
-        val = self.critic(x).squeeze(-1)
+        val = self.critic(x).squeeze(-1).float()
         return logp, ent, val
 
 
@@ -286,7 +398,7 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     target_kl: float = 0.03
     epochs: int = 4
-    minibatch_size: int = 2048
+    minibatch_size: int = 4096
     hidden_dim: int = 256
     eval_interval: int = 8  # every N updates
     eval_cars: int = 128
@@ -303,6 +415,10 @@ class PPOConfig:
     peri_dim: int = PERI_FEAT_DIM
     coord_conv: bool = False
     vision_scale: float = 1.0
+    use_memory: bool = False
+    mem_dim: int = 128
+    seq_len: int = 16
+    use_amp: bool = True
     mixed_levels: tuple[str, ...] = ()
 
 
@@ -393,14 +509,19 @@ def evaluate_policy(
         )
 
     obs = env.reset(seed=seed)
+    h_state = model.init_hidden(num_cars, device)
     for t in range(max_steps):
         norm_o = obs_norm.normalize(obs)
         o_t = torch.from_numpy(norm_o).to(device)
         l_t = torch.from_numpy(env.sim.lidar).to(device) if model.use_vision else None
         p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if model.use_peri else None
-        act_t, _, _ = model.act(o_t, l_t, deterministic=True, peri=p_t)
+        act_t, _, _, h_state = model.act(o_t, l_t, deterministic=True, peri=p_t, h_state=h_state, return_h=True)
         act_np = act_t.cpu().numpy().astype(np.float32)
         obs, rew, term, trunc, info = env.step(act_np)
+        if h_state is not None:
+            done_m = term | trunc
+            if np.any(done_m):
+                h_state[torch.from_numpy(done_m).to(device)] = 0.0
         if rec is not None and t < max_steps:
             rec.capture(success_mask=info["success"], reward_terms=info["reward_terms"])
 
@@ -456,15 +577,21 @@ def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
     sd = ckpt["model_state"]
     has_vision = any(k.startswith("vision.") for k in sd.keys())
     has_peri = any(k.startswith("peri.") for k in sd.keys())
+    has_memory = any(k.startswith("mingru.") for k in sd.keys())
     raw_cfg["use_vision"] = has_vision
     raw_cfg["use_peri"] = has_peri
+    raw_cfg["use_memory"] = has_memory
     if has_vision and "vision.net.0.weight" in sd:
         raw_cfg["coord_conv"] = int(sd["vision.net.0.weight"].shape[1]) == 3
     if has_vision and "vision.net.5.weight" in sd:
         raw_cfg["vision_dim"] = int(sd["vision.net.5.weight"].shape[0])
     if has_peri and "peri.head.1.weight" in sd:
         raw_cfg["peri_dim"] = int(sd["peri.head.1.weight"].shape[0])
-    cfg = PPOConfig(**raw_cfg)
+    if has_memory and "mingru.norm.weight" in sd:
+        raw_cfg["mem_dim"] = int(sd["mingru.norm.weight"].shape[0])
+    # Filter to valid PPOConfig fields for forward/backward compatibility
+    valid_fields = set(PPOConfig.__dataclass_fields__.keys())
+    cfg = PPOConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
     model = ActorCritic(
         OBS_DIM,
         ACT_DIM,
@@ -475,6 +602,8 @@ def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
         peri_dim=cfg.peri_dim,
         coord_conv=cfg.coord_conv,
         vision_scale=cfg.vision_scale,
+        use_memory=has_memory,
+        mem_dim=cfg.mem_dim,
     ).to(device)
     model.load_state_dict(sd)
     obs_norm = RunningObsNorm(OBS_DIM)
@@ -678,6 +807,8 @@ def train_ppo(
         peri_dim=cfg.peri_dim,
         coord_conv=cfg.coord_conv,
         vision_scale=cfg.vision_scale,
+        use_memory=cfg.use_memory,
+        mem_dim=cfg.mem_dim,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     obs_norm = RunningObsNorm(OBS_DIM)
@@ -687,16 +818,22 @@ def train_ppo(
         cfg.vision_dim = res_cfg.vision_dim
         cfg.peri_dim = res_cfg.peri_dim
         cfg.vision_scale = res_cfg.vision_scale
+        cfg.use_memory = res_cfg.use_memory
+        cfg.mem_dim = res_cfg.mem_dim
         model = res_model
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
         obs_norm = res_norm
         if verbose:
-            print(f"[PPO] Resumed weights & obs_norm from {resume_from} (coord_conv={cfg.coord_conv}, vision={cfg.vision_dim}+{cfg.peri_dim})")
+            print(f"[PPO] Resumed weights & obs_norm from {resume_from} (coord_conv={cfg.coord_conv}, vision={cfg.vision_dim}+{cfg.peri_dim}, mem={cfg.use_memory}:{cfg.mem_dim})")
 
     T = cfg.rollout_steps
     N = cfg.num_cars
     # Per-env return scaling for single-level runs too (prevents huge vf_loss from drowning out CoordConv CNN gradients!)
     single_ret_scale = _RunningReturnScale(N, gamma=cfg.gamma) if mixed_env is None else None
+    seq_len = min(int(cfg.seq_len), T)
+    while T % seq_len != 0 and seq_len > 1:
+        seq_len -= 1
+    num_chunks = T // seq_len
     # Preallocated rollout buffers (NEVER alias sim arrays!)
     buf_obs = np.empty((T, N, OBS_DIM), dtype=np.float32)
     buf_lidar = np.empty((T, N, LIDAR_DIM), dtype=np.float16) if cfg.use_vision else None
@@ -708,6 +845,8 @@ def train_ppo(
     buf_term = np.empty((T, N), dtype=np.bool_)
     buf_trunc = np.empty((T, N), dtype=np.bool_)
     buf_boot = np.empty((T, N), dtype=np.float32)
+    buf_h0 = np.empty((num_chunks, N, model.mem_dim), dtype=np.float32) if model.use_memory else None
+    h_state = model.init_hidden(N, device)
 
     num_updates = max(1, cfg.total_steps // (T * N))
     obs = env.reset(seed=cfg.seed)
@@ -817,10 +956,14 @@ def train_ppo(
         # Domain-randomize procedural worlds every 3 updates (works in both simultaneous mixed & single-level runs!)
         if mixed_env is not None and upd > 1 and (upd - 1) % 3 == 0:
             obs = mixed_env.randomize_procedural()
+            if h_state is not None:
+                h_state.zero_()
         elif mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc") and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs
+                if h_state is not None:
+                    h_state.zero_()
         if live_weights:
             for wk, wv in list(live_weights.items()):
                 if wk in env.reward_weights:
@@ -844,6 +987,8 @@ def train_ppo(
                     if wk in env.reward_weights:
                         env.reward_weights[wk] = float(wv)
             ti0 = time.perf_counter()
+            if buf_h0 is not None and t % seq_len == 0:
+                buf_h0[t // seq_len] = h_state.cpu().numpy()
             norm_obs = obs_norm.normalize(obs)
             buf_obs[t] = norm_obs
             if buf_lidar is not None:
@@ -854,7 +999,7 @@ def train_ppo(
             l_t = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
             p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
             with torch.no_grad():
-                raw_act_t, logp_t, val_t = model.act(o_t, l_t, peri=p_t)
+                raw_act_t, logp_t, val_t, h_state = model.act(o_t, l_t, peri=p_t, h_state=h_state, return_h=True)
             raw_act_np = raw_act_t.cpu().numpy().astype(np.float32)
             clipped_act_np = np.clip(raw_act_np, -1.0, 1.0)
             buf_act[t] = raw_act_np
@@ -867,9 +1012,13 @@ def train_ppo(
             tot_sim_s += time.perf_counter() - ts0
 
             # Copy reward & flags into rollout buffer (normalized by running return std so vf_loss stays ~0.2!)
-            buf_rew[t] = single_ret_scale.normalize(rew, term | trunc) if single_ret_scale is not None else rew
+            done_mask = term | trunc
+            buf_rew[t] = single_ret_scale.normalize(rew, done_mask) if single_ret_scale is not None else rew
             buf_term[t] = term
             buf_trunc[t] = trunc
+
+            if h_state is not None and np.any(done_mask):
+                h_state[torch.from_numpy(done_mask).to(device)] = 0.0
 
             # Value bootstrapping for time-limit truncation
             if np.any(trunc):
@@ -878,7 +1027,8 @@ def train_ppo(
                     trunc_o = torch.from_numpy(obs_norm.normalize(obs[trunc_idx])).to(device)
                     trunc_l = torch.from_numpy(env.sim.lidar[trunc_idx]).to(device) if cfg.use_vision else None
                     trunc_p = torch.from_numpy(env.sim.peri_lidar[trunc_idx]).to(device) if cfg.use_peri else None
-                    trunc_v = model.value(trunc_o, trunc_l, trunc_p).cpu().numpy().astype(np.float32)
+                    trunc_h = h_state[torch.from_numpy(trunc_idx).to(device)] if h_state is not None else None
+                    trunc_v = model.value(trunc_o, trunc_l, trunc_p, h_state=trunc_h).cpu().numpy().astype(np.float32)
                 buf_boot[t] = 0.0
                 buf_boot[t, trunc_idx] = trunc_v
             else:
@@ -900,7 +1050,7 @@ def train_ppo(
             last_o = torch.from_numpy(obs_norm.normalize(obs)).to(device)
             last_l = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
             last_p = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
-            last_val = model.value(last_o, last_l, last_p).cpu().numpy().astype(np.float32)
+            last_val = model.value(last_o, last_l, last_p, h_state=h_state).cpu().numpy().astype(np.float32)
 
         adv = np.zeros((T, N), dtype=np.float32)
         last_gae = np.zeros((N,), dtype=np.float32)
@@ -914,56 +1064,126 @@ def train_ppo(
             adv[t] = last_gae
 
         ret = adv + buf_val
-
-        # Flatten
-        f_obs = torch.from_numpy(buf_obs.reshape(T * N, OBS_DIM)).to(device)
-        f_lidar_np = buf_lidar.reshape(T * N, LIDAR_DIM) if buf_lidar is not None else None
-        f_peri_np = buf_peri.reshape(T * N, PERI_DIM) if buf_peri is not None else None
-        f_act = torch.from_numpy(buf_act.reshape(T * N, ACT_DIM)).to(device)
-        f_logp = torch.from_numpy(buf_logp.reshape(T * N)).to(device)
-        f_adv = torch.from_numpy(adv.reshape(T * N)).to(device)
-        f_ret = torch.from_numpy(ret.reshape(T * N)).to(device)
-
-        f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
-
-        batch_n = T * N
-        mb = min(cfg.minibatch_size, batch_n)
+        use_mps_amp = bool(cfg.use_amp and device.type == "mps")
         pg_losses, vf_losses, ent_vals, kl_vals = [], [], [], []
         early_stop = False
 
-        for _ in range(cfg.epochs):
-            perm = torch.randperm(batch_n, device=device)
-            for start in range(0, batch_n, mb):
-                idx = perm[start : start + mb]
-                idx_np = idx.cpu().numpy() if (f_lidar_np is not None or f_peri_np is not None) else None
-                mb_lidar = torch.from_numpy(f_lidar_np[idx_np].astype(np.float32)).to(device) if f_lidar_np is not None else None
-                mb_peri = torch.from_numpy(f_peri_np[idx_np].astype(np.float32)).to(device) if f_peri_np is not None else None
-                new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
-                log_ratio = new_lp - f_logp[idx]
-                ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
-                approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                if approx_kl > 1.5 * cfg.target_kl:
-                    early_stop = True
+        if model.use_memory and buf_h0 is not None:
+            # --- Sequence-chunked on-device PPO update for MinGRU ([S, L, ...]) ---
+            def _to_seq(arr: np.ndarray) -> np.ndarray:
+                # [T, N, ...] -> [num_chunks, seq_len, N, ...] -> [num_chunks * N, seq_len, ...]
+                tail = arr.shape[2:]
+                return np.ascontiguousarray(
+                    arr.reshape(num_chunks, seq_len, N, *tail).transpose(0, 2, 1, *range(3, 3 + len(tail))).reshape(num_chunks * N, seq_len, *tail)
+                )
+
+            S = num_chunks * N
+            s_obs = torch.from_numpy(_to_seq(buf_obs)).to(device)
+            s_lidar = torch.from_numpy(_to_seq(buf_lidar)).to(device) if buf_lidar is not None else None
+            s_peri = torch.from_numpy(_to_seq(buf_peri)).to(device) if buf_peri is not None else None
+            s_act = torch.from_numpy(_to_seq(buf_act)).to(device)
+            s_logp = torch.from_numpy(_to_seq(buf_logp)).to(device)
+            s_adv = torch.from_numpy(_to_seq(adv)).to(device)
+            s_ret = torch.from_numpy(_to_seq(ret)).to(device)
+            s_done = torch.from_numpy(_to_seq((buf_term | buf_trunc).astype(np.float32))).to(device)
+            s_h0 = torch.from_numpy(np.ascontiguousarray(buf_h0.reshape(S, model.mem_dim))).to(device)
+
+            s_adv = (s_adv - s_adv.mean()) / (s_adv.std() + 1e-8)
+            mb_seqs = max(1, min(cfg.minibatch_size // seq_len, S))
+
+            for _ in range(cfg.epochs):
+                perm = torch.randperm(S, device=device)
+                for start in range(0, S, mb_seqs):
+                    idx = perm[start : start + mb_seqs]
+                    mb_lidar = s_lidar[idx].float() if s_lidar is not None else None
+                    mb_peri = s_peri[idx].float() if s_peri is not None else None
+                    if use_mps_amp:
+                        with torch.autocast("mps", dtype=torch.float16):
+                            new_lp, ent, new_v = model.evaluate_actions(
+                                s_obs[idx], s_act[idx], mb_lidar, mb_peri, h0=s_h0[idx], done_seq=s_done[idx]
+                            )
+                    else:
+                        new_lp, ent, new_v = model.evaluate_actions(
+                            s_obs[idx], s_act[idx], mb_lidar, mb_peri, h0=s_h0[idx], done_seq=s_done[idx]
+                        )
+                    log_ratio = new_lp - s_logp[idx]
+                    ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                    if approx_kl > 1.5 * cfg.target_kl:
+                        early_stop = True
+                        break
+
+                    mb_adv = s_adv[idx]
+                    surr1 = ratio * mb_adv
+                    surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * mb_adv
+                    pg_loss = -torch.min(surr1, surr2).mean()
+                    vf_loss = 0.5 * ((new_v - s_ret[idx]) ** 2).mean()
+                    ent_loss = ent.mean()
+                    loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
+
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    optimizer.step()
+
+                    pg_losses.append(float(pg_loss.item()))
+                    vf_losses.append(float(vf_loss.item()))
+                    ent_vals.append(float(ent_loss.item()))
+                    kl_vals.append(float(approx_kl))
+                if early_stop:
                     break
+        else:
+            # --- Fast on-device flat PPO update (zero per-minibatch CPU<->MPS transfers!) ---
+            f_obs = torch.from_numpy(buf_obs.reshape(T * N, OBS_DIM)).to(device)
+            f_lidar_t = torch.from_numpy(buf_lidar.reshape(T * N, LIDAR_DIM)).to(device) if buf_lidar is not None else None
+            f_peri_t = torch.from_numpy(buf_peri.reshape(T * N, PERI_DIM)).to(device) if buf_peri is not None else None
+            f_act = torch.from_numpy(buf_act.reshape(T * N, ACT_DIM)).to(device)
+            f_logp = torch.from_numpy(buf_logp.reshape(T * N)).to(device)
+            f_adv = torch.from_numpy(adv.reshape(T * N)).to(device)
+            f_ret = torch.from_numpy(ret.reshape(T * N)).to(device)
 
-                surr1 = ratio * f_adv[idx]
-                surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * f_adv[idx]
-                pg_loss = -torch.min(surr1, surr2).mean()
-                vf_loss = 0.5 * ((new_v - f_ret[idx]) ** 2).mean()
-                ent_loss = ent.mean()
-                loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
+            f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                optimizer.step()
+            batch_n = T * N
+            mb = min(cfg.minibatch_size, batch_n)
 
-                pg_losses.append(float(pg_loss.item()))
-                vf_losses.append(float(vf_loss.item()))
-                ent_vals.append(float(ent_loss.item()))
-                kl_vals.append(float(approx_kl))
-            if early_stop:
-                break
+            for _ in range(cfg.epochs):
+                perm = torch.randperm(batch_n, device=device)
+                for start in range(0, batch_n, mb):
+                    idx = perm[start : start + mb]
+                    mb_lidar = f_lidar_t[idx].float() if f_lidar_t is not None else None
+                    mb_peri = f_peri_t[idx].float() if f_peri_t is not None else None
+                    if use_mps_amp:
+                        with torch.autocast("mps", dtype=torch.float16):
+                            new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
+                    else:
+                        new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
+                    log_ratio = new_lp - f_logp[idx]
+                    ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                    if approx_kl > 1.5 * cfg.target_kl:
+                        early_stop = True
+                        break
+
+                    mb_adv = f_adv[idx]
+                    surr1 = ratio * mb_adv
+                    surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * mb_adv
+                    pg_loss = -torch.min(surr1, surr2).mean()
+                    vf_loss = 0.5 * ((new_v - f_ret[idx]) ** 2).mean()
+                    ent_loss = ent.mean()
+                    loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
+
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    optimizer.step()
+
+                    pg_losses.append(float(pg_loss.item()))
+                    vf_losses.append(float(vf_loss.item()))
+                    ent_vals.append(float(ent_loss.item()))
+                    kl_vals.append(float(approx_kl))
+                if early_stop:
+                    break
         tot_upd_s += time.perf_counter() - tu0
 
         # --- Logging & evaluation ---

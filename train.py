@@ -28,6 +28,10 @@ def main() -> None:
     p.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to resume weights & obs_norm from")
     p.add_argument("--mixed", action="store_true", help="Train one unified generalist policy cycling across all training environments")
     p.add_argument("--mixed-levels", type=str, default=None, help="Comma-separated list of levels for --mixed")
+    p.add_argument("--memory", action="store_true", help="Enable MinGRU recurrent memory head in ActorCritic")
+    p.add_argument("--mem-dim", type=int, default=128, help="MinGRU hidden state dimension")
+    p.add_argument("--seq-len", type=int, default=16, help="MinGRU sequence chunk length for PPO updates")
+    p.add_argument("--minibatch-size", type=int, default=4096, help="PPO minibatch size")
     args = p.parse_args()
 
     mixed_levels: tuple[str, ...] = ()
@@ -62,6 +66,10 @@ def main() -> None:
         curriculum=not args.no_curriculum,
         eval_interval=args.eval_interval,
         replay_interval=args.replay_interval,
+        minibatch_size=args.minibatch_size,
+        use_memory=args.memory,
+        mem_dim=args.mem_dim,
+        seq_len=args.seq_len,
         mixed_levels=mixed_levels,
     )
     resume_path = Path(args.resume) if args.resume else None

@@ -166,3 +166,60 @@ def test_forward_lidar_grid_and_cnn_vision_encoder():
     assert np.all((peri >= 0.0) & (peri <= 1.0))
     act, lp, val = net.act(obs, torch.from_numpy(lidar), peri=torch.from_numpy(peri))
     assert act.shape == (2, ACT_DIM) and lp.shape == (2,) and val.shape == (2,)
+
+
+def test_mingru_equivalence_and_checkpoint(tmp_path):
+    """Verify MinGRU single-step rollout matches chunked sequence PPO update with done resets + checkpoint round-trip."""
+    from rocket_car.config import LIDAR_DIM, PERI_DIM
+    from rocket_car.ppo import PPOConfig, RunningObsNorm, load_checkpoint, save_checkpoint
+
+    torch.manual_seed(7)
+    B, L = 4, 8
+    model = ActorCritic(
+        OBS_DIM, ACT_DIM, hidden=128, use_vision=True, vision_dim=32,
+        use_peri=True, peri_dim=24, coord_conv=True, vision_scale=2.2,
+        use_memory=True, mem_dim=64,
+    )
+    model.eval()
+    obs_seq = torch.randn(B, L, OBS_DIM)
+    lid_seq = torch.rand(B, L, LIDAR_DIM)
+    per_seq = torch.rand(B, L, PERI_DIM)
+    act_seq = torch.randn(B, L, ACT_DIM)
+    done_seq = torch.zeros(B, L)
+    done_seq[0, 3] = 1.0
+    done_seq[2, 1] = 1.0
+    done_seq[2, 5] = 1.0
+    h0 = torch.randn(B, 64)
+
+    # 1. Step-by-step rollout values & log-probs
+    h = h0.clone()
+    step_vals, step_lps = [], []
+    with torch.no_grad():
+        for t in range(L):
+            x_t, h_next = model._step_features(obs_seq[:, t], lid_seq[:, t], per_seq[:, t], h)
+            mean = model.actor(x_t)
+            std = torch.exp(model.log_std.clamp(-4.0, 1.0))
+            lp = torch.distributions.Normal(mean, std).log_prob(act_seq[:, t]).sum(dim=-1)
+            v = model.critic(x_t).squeeze(-1)
+            step_lps.append(lp)
+            step_vals.append(v)
+            h = h_next * (1.0 - done_seq[:, t : t + 1])
+        step_lps_t = torch.stack(step_lps, dim=1)
+        step_vals_t = torch.stack(step_vals, dim=1)
+
+        # 2. Chunked sequence evaluate_actions
+        seq_lps_t, seq_ent_t, seq_vals_t = model.evaluate_actions(
+            obs_seq, act_seq, lid_seq, per_seq, h0=h0, done_seq=done_seq
+        )
+
+    assert torch.max(torch.abs(step_lps_t - seq_lps_t)).item() < 1e-5
+    assert torch.max(torch.abs(step_vals_t - seq_vals_t)).item() < 1e-5
+    assert seq_ent_t.shape == (B, L)
+
+    # 3. Checkpoint save & auto-detect load
+    ckpt_p = tmp_path / "mingru.pt"
+    cfg = PPOConfig(hidden_dim=128, coord_conv=True, vision_dim=32, peri_dim=24, vision_scale=2.2, use_memory=True, mem_dim=64)
+    save_checkpoint(ckpt_p, model, RunningObsNorm(OBS_DIM), cfg, {}, {"eval_sr": 0.5})
+    loaded, _, loaded_cfg, _ = load_checkpoint(ckpt_p)
+    assert loaded.use_memory is True and loaded.mem_dim == 64
+    assert loaded_cfg.use_memory is True and loaded_cfg.mem_dim == 64

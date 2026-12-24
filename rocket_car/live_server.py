@@ -299,6 +299,7 @@ async def run_server(
         "proc_wp_idx": 0,
         "proc_wp_cooldown": 0,
         "stuck_ticks": None,
+        "h_state": None,
         "sim_dt": 1.0 / 30.0,
     }
 
@@ -370,6 +371,7 @@ async def run_server(
         state["proc_wp_idx"] = 0
         state["proc_wp_cooldown"] = 0
         state["stuck_ticks"] = np.zeros(n_cars, dtype=np.int32)
+        state["h_state"] = model_obj.init_hidden(n_cars, torch.device("cpu")) if model_obj is not None else None
         state["manual_pole_active"] = False
         state["manual_pole_pos"] = None
         state["sim_dt"] = 1.0 / cfg.policy_hz
@@ -413,6 +415,8 @@ async def run_server(
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
             sim.reset(seed=int(rng.integers(0, 1_000_000)))
+            if state["h_state"] is not None:
+                state["h_state"].zero_()
             if state["stuck_ticks"] is not None:
                 state["stuck_ticks"].fill(0)
             gwps = state["gauntlet_wps"]
@@ -680,7 +684,11 @@ async def run_server(
                     norm_o = on.normalize(sim.obs)
                     l_t = torch.from_numpy(sim.lidar) if m.use_vision else None
                     p_t = torch.from_numpy(sim.peri_lidar) if m.use_peri else None
-                    act_t, _, _ = m.act(torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t)
+                    act_t, _, _, h_next = m.act(
+                        torch.from_numpy(norm_o), l_t, deterministic=True, peri=p_t,
+                        h_state=state.get("h_state"), return_h=True,
+                    )
+                    state["h_state"] = h_next
                     act_arr[:, :] = act_t.numpy()
             sim.step(act_arr)
             gwps = state["gauntlet_wps"]
@@ -748,6 +756,8 @@ async def run_server(
                         sim.angvel[ci_i, :] = 0.0
                         sim.quat[ci_i, :] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
                         sim.suction_strength[ci_i] = 0.0
+                        if state.get("h_state") is not None:
+                            state["h_state"][ci_i].zero_()
                         if gwps is not None:
                             state["gauntlet_idx"][ci_i] = 0
                             sim.car_goals[ci_i, :] = np.array(gwps[0].pos, dtype=np.float32)
