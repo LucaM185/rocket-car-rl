@@ -237,3 +237,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - `fast_mlp_4th`: `9,813` sps incl. eval (`11,165` train-only sps, `sim 39.7% / inf 13.4% / upd 46.9%`) vs old `9,089` sps.
     - `fast_mingru_4th`: `9,336` sps incl. eval (`10,013` train-only sps, only `~5%` overhead for full 128-dim recurrent memory!).
     - `fast_mingru_8th`: **`11,645` sps** incl. eval (**`12,447` train-only sps**, `sim 28.6% / inf 14.4% / upd 57.0%`).
+- **Anti-Spin + Anti-Orbit Reward Fix (`30f8fdd`) & `runs/level15_omni_proc_v3_mingru` (from scratch, `MinGRU-128`, `7.86M` steps / `120` upd, `10m58s`, `12,030 sps`):**
+  - Added quadratic spin damping `r_spin = -0.22 * max(0, |angvel| - 1.2)^2 * non_suc`, closed the under-island orbiting loophole in `r_vert_park` (penalizing `vert_blocked & no_vert_climb` regardless of horizontal speed), and gated `r_look` off when `vert_blocked`.
+  - **4-unseen-omni-worlds (`seeds 701..704`, `v2_mlp_old` vs `v3_mingru_best`):**
+    - **Spin rate:** `mean |angvel| = 1.30 → 0.63 rad/s` (**`-51.5%`**), high-spin ticks (`> 2.0 rad/s`) **`21.7% → 2.0%`** (**`-90.8%`**, 11× reduction!), wall hits **`1,831 → 1,286`** (**`-29.8%`**).
+    - **Navigation (already beats `v2_mlp` from scratch in half the steps!):** `UP = 40.7% → 44.3%`, `DOWN = 72.2% → 76.0%`, `FLAT = 28.2% → 33.4%`.
+    - **Honest gap:** `SUCTION = 0.0%` from scratch (vs `50.3%` in `v2_mlp` which had Stage 1 `level13_suction_lab` pre-training), giving `37.9%` overall unseen SR (`39.8%` held-out eval SR, still climbing at `upd 120`). Live 3D Playground updated onto `v3_mingru/best.pt`.
