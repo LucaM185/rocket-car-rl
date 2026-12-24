@@ -12,7 +12,7 @@ import { VIEWER_CONFIG } from "./config";
 import { DebuggerOverlay, drawLidarCanvases, formatTelemetryHTML, type DebugOverlayState } from "./debugger";
 import { SuctionRenderer } from "./effects/suction";
 import { ThrusterRenderer } from "./effects/thrusters";
-import { ManualFlightClient, type LiveInitPacket } from "./manualFlight";
+import { ManualFlightClient, type LiveInitPacket, type ServerCatalog } from "./manualFlight";
 import { createEmptyCarState, loadManifest, loadReplay, sampleCarState } from "./replay";
 import type {
   CameraMode,
@@ -89,6 +89,10 @@ class RocketCarViewer {
 
   // UI refs
   private elReplaySelect!: HTMLSelectElement;
+  private elLiveLevelSelect!: HTMLSelectElement;
+  private elLiveCkptSelect!: HTMLSelectElement;
+  private elLiveLoadBtn!: HTMLButtonElement;
+  private liveCatalog: ServerCatalog | null = null;
   private elCaption!: HTMLElement;
   private elTrainTime!: HTMLElement;
   private elPlayBtn!: HTMLButtonElement;
@@ -200,7 +204,9 @@ class RocketCarViewer {
 
     this.manualFlight = new ManualFlightClient(
       () => this.updateFlightUI(),
-      (pkt) => this.handleLiveInit(pkt)
+      (pkt) => this.handleLiveInit(pkt),
+      undefined,
+      (cat) => this.updateLiveCatalog(cat)
     );
 
     this.applyQueryDefaults();
@@ -255,12 +261,19 @@ class RocketCarViewer {
 
   private buildHUD(): void {
     this.hudRoot.innerHTML = `
-      <div class="hud-panel hud-top-left">
+      <div class="hud-panel hud-top-left" style="max-width:340px;">
         <div class="hud-title-row">
           <div class="hud-brand"><span class="hud-dot"></span>ROCKET CAR RL</div>
-          <span style="font-size:10px;color:#8b9ab0;">M2 VIEWER</span>
+          <span style="font-size:10px;color:#8b9ab0;">3D PLAYGROUND</span>
         </div>
         <select id="replay-select"></select>
+        <div id="live-switcher" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.16);">
+          <div style="display:flex;gap:4px;align-items:center;">
+            <select id="live-level-select" title="Switch live environment" style="flex:1;min-width:0;"></select>
+            <button id="live-load-btn" style="padding:4px 9px;white-space:nowrap;">Load</button>
+          </div>
+          <select id="live-ckpt-select" title="Choose trained model or Manual Flight" style="width:100%;"></select>
+        </div>
         <div class="hud-caption">
           <span id="replay-caption">Loading…</span>
           <b id="train-time"></b>
@@ -268,7 +281,7 @@ class RocketCarViewer {
       </div>
 
       <div class="hud-top-right">
-        <div class="hud-panel" style="display:flex;flex-direction:column;gap:6px;align-items:flex-end;">
+        <div class="hud-panel" style="display:flex;flex-direction:column;gap:6px;align-items:flex-end;max-width:520px;">
           <div class="btn-group" id="cam-group">
             <button data-cam="orbit" class="active">Orbit</button>
             <button data-cam="follow">Follow</button>
@@ -280,7 +293,7 @@ class RocketCarViewer {
             <button data-cars="all" class="active">All</button>
             <button id="debug-toggle">Debug</button>
           </div>
-          <div class="btn-group">
+          <div class="btn-group" style="flex-wrap:wrap;justify-content:flex-end;">
             <button id="flight-btn">Live / Manual</button>
             <button id="move-pole-btn">Move Pole</button>
             <button id="rand-pole-btn">Random Pole</button>
@@ -327,6 +340,9 @@ class RocketCarViewer {
     `;
 
     this.elReplaySelect = this.hudRoot.querySelector("#replay-select")!;
+    this.elLiveLevelSelect = this.hudRoot.querySelector("#live-level-select")!;
+    this.elLiveCkptSelect = this.hudRoot.querySelector("#live-ckpt-select")!;
+    this.elLiveLoadBtn = this.hudRoot.querySelector("#live-load-btn")!;
     this.elCaption = this.hudRoot.querySelector("#replay-caption")!;
     this.elTrainTime = this.hudRoot.querySelector("#train-time")!;
     this.elPlayBtn = this.hudRoot.querySelector("#play-btn")!;
@@ -342,6 +358,27 @@ class RocketCarViewer {
       const entry = this.manifest.find((m) => m.id === this.elReplaySelect.value);
       if (entry) void this.loadAndActivateReplay(entry);
     });
+
+    const loadSelectedLiveEnv = () => {
+      const level = this.elLiveLevelSelect.value;
+      const ckpt = this.elLiveCkptSelect.value;
+      if (!level) return;
+      if (!this.manualFlightMode) {
+        this.toggleManualFlight();
+      }
+      this.manualFlight.sendCommand({
+        type: "start_sim",
+        level,
+        checkpoint: ckpt || "",
+        num_cars: ckpt ? 50 : 1,
+      });
+    };
+    this.elLiveLevelSelect.addEventListener("change", () => {
+      this.selectBestCheckpointForLevel(this.elLiveLevelSelect.value);
+      loadSelectedLiveEnv();
+    });
+    this.elLiveLoadBtn.addEventListener("click", loadSelectedLiveEnv);
+    this.elLiveCkptSelect.addEventListener("change", loadSelectedLiveEnv);
 
     this.elPlayBtn.addEventListener("click", () => {
       this.playing = !this.playing;
@@ -561,6 +598,12 @@ class RocketCarViewer {
     this.debuggerOverlay = new DebuggerOverlay(pkt.obs_ray_dirs, pkt.obs_ray_max_dist, pkt.wheel_mounts);
     this.scene.add(this.carFleet.group, this.thrusters.group, this.suction.group, this.debuggerOverlay.group);
 
+    if (pkt.catalog) {
+      this.updateLiveCatalog(pkt.catalog, pkt.level);
+    } else if (this.elLiveLevelSelect && pkt.level) {
+      this.elLiveLevelSelect.value = pkt.level;
+    }
+
     this.elCaption.textContent =
       pkt.mode === "ai"
         ? `LIVE AI (${this.liveNumCars} cars): ${pkt.level} — Click anywhere to move pole`
@@ -609,6 +652,43 @@ class RocketCarViewer {
       this.controls.update();
     }
     this.updateFlightUI();
+  }
+
+  private updateLiveCatalog(cat: ServerCatalog, activeLevel?: string): void {
+    this.liveCatalog = cat;
+    const curLvl = activeLevel || this.elLiveLevelSelect.value || this.manualFlight.levelName || "level12_proc_arena";
+    const levelNames = Object.keys(cat.levels || {});
+    if (levelNames.length > 0) {
+      this.elLiveLevelSelect.innerHTML = levelNames
+        .map((name) => `<option value="${name}">${name}</option>`)
+        .join("");
+      if (levelNames.includes(curLvl)) {
+        this.elLiveLevelSelect.value = curLvl;
+      }
+    }
+    const prevCkpt = this.elLiveCkptSelect.value;
+    const ckpts = cat.checkpoints || [];
+    this.elLiveCkptSelect.innerHTML = [
+      `<option value="">Manual Flight (Keyboard / Gamepad)</option>`,
+      ...ckpts.map((c) => `<option value="${c.path}">${c.label}</option>`),
+    ].join("");
+    if (prevCkpt && ckpts.some((c) => c.path === prevCkpt)) {
+      this.elLiveCkptSelect.value = prevCkpt;
+    } else {
+      this.selectBestCheckpointForLevel(this.elLiveLevelSelect.value);
+    }
+  }
+
+  private selectBestCheckpointForLevel(levelName: string): void {
+    if (!this.liveCatalog) return;
+    const ckpts = this.liveCatalog.checkpoints || [];
+    const match =
+      ckpts.find((c) => c.run.startsWith(levelName) && c.name === "best.pt") ||
+      ckpts.find((c) => c.run.startsWith(levelName)) ||
+      ckpts[0];
+    if (match) {
+      this.elLiveCkptSelect.value = match.path;
+    }
   }
 
   private updateFlightUI(): void {
