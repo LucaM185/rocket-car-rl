@@ -281,7 +281,7 @@ class PPOConfig:
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
-    ent_coef: float = 0.005
+    ent_coef: float = 0.0015
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float = 0.03
@@ -695,6 +695,8 @@ def train_ppo(
 
     T = cfg.rollout_steps
     N = cfg.num_cars
+    # Per-env return scaling for single-level runs too (prevents huge vf_loss from drowning out CoordConv CNN gradients!)
+    single_ret_scale = _RunningReturnScale(N, gamma=cfg.gamma) if mixed_env is None else None
     # Preallocated rollout buffers (NEVER alias sim arrays!)
     buf_obs = np.empty((T, N, OBS_DIM), dtype=np.float32)
     buf_lidar = np.empty((T, N, LIDAR_DIM), dtype=np.float16) if cfg.use_vision else None
@@ -769,7 +771,7 @@ def train_ppo(
                 "steps": tot_steps,
                 "target_steps": num_updates * T * N,
                 "sps": round(tot_steps / max(time.perf_counter() - t_start, 1e-6), 1),
-                "mean_return": round(float(np.mean(env.ep_returns[-200:])) if env.ep_returns else 0.0, 2),
+                "mean_return": round(float(np.mean(env.ep_returns[-1024:])) if env.ep_returns else 0.0, 2),
                 "eval_sr": hist_list[-1]["eval_sr"] if hist_list else None,
                 "train_sr": hist_list[-1]["train_sr"] if hist_list else 0.0,
                 "best_eval_sr": round(max(0.0, best_sr), 4),
@@ -864,8 +866,8 @@ def train_ppo(
             obs, rew, term, trunc, info = env.step(clipped_act_np)
             tot_sim_s += time.perf_counter() - ts0
 
-            # Copy reward & flags into rollout buffer (no aliasing)
-            buf_rew[t] = rew
+            # Copy reward & flags into rollout buffer (normalized by running return std so vf_loss stays ~0.2!)
+            buf_rew[t] = single_ret_scale.normalize(rew, term | trunc) if single_ret_scale is not None else rew
             buf_term[t] = term
             buf_trunc[t] = trunc
 
@@ -967,8 +969,8 @@ def train_ppo(
         # --- Logging & evaluation ---
         elapsed = time.perf_counter() - t_start
         sps = tot_steps / max(elapsed, 1e-6)
-        train_sr = float(np.mean(env.ep_successes[-200:])) if env.ep_successes else 0.0
-        mean_ret = float(np.mean(env.ep_returns[-200:])) if env.ep_returns else 0.0
+        train_sr = float(np.mean(env.ep_successes[-1024:])) if env.ep_successes else 0.0
+        mean_ret = float(np.mean(env.ep_returns[-1024:])) if env.ep_returns else 0.0
         mean_terms = {k: float(np.mean(v)) for k, v in term_accum.items()}
 
         eval_sr = None
