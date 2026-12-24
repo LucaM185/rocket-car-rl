@@ -482,6 +482,128 @@ def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
     return model, obs_norm, cfg, ckpt
 
 
+class _RunningReturnScale:
+    """Tracks running variance of discounted returns per environment for balanced multi-env reward scaling."""
+
+    def __init__(self, n_cars: int, gamma: float = 0.99) -> None:
+        self.ret = np.zeros(n_cars, dtype=np.float64)
+        self.gamma = float(gamma)
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = 1e-4
+
+    def normalize(self, rew: np.ndarray, done: np.ndarray) -> np.ndarray:
+        self.ret = self.ret * self.gamma + rew.astype(np.float64)
+        bm = float(self.ret.mean())
+        bv = float(self.ret.var())
+        bc = float(self.ret.size)
+        delta = bm - self.mean
+        tot = self.count + bc
+        self.mean += delta * bc / tot
+        m_a = self.var * self.count
+        m_b = bv * bc
+        self.var = (m_a + m_b + delta * delta * self.count * bc / tot) / tot
+        self.count = tot
+        self.ret[done] = 0.0
+        std = float(np.sqrt(max(self.var, 1e-4)))
+        return np.clip(rew / std, -10.0, 10.0).astype(np.float32)
+
+
+class _SimProxy:
+    """Lightweight concatenated lidar/peri_lidar buffer proxy for SimultaneousMixedEnv."""
+
+    def __init__(self, total_cars: int) -> None:
+        self.num_cars = total_cars
+        self.lidar = np.zeros((total_cars, LIDAR_DIM), dtype=np.float32)
+        self.peri_lidar = np.zeros((total_cars, PERI_DIM), dtype=np.float32)
+
+
+class SimultaneousMixedEnv:
+    """Runs K LevelEnvs in parallel inside EVERY rollout step with per-env reward normalization.
+
+    Eliminates sequential catastrophic forgetting and cross-env reward-scale mismatch!
+    """
+
+    def __init__(
+        self,
+        level_names: tuple[str, ...],
+        total_cars: int,
+        seed: int = 0,
+        difficulty: float = 0.0,
+        gamma: float = 0.99,
+        recovery_spawns: bool | None = None,
+    ) -> None:
+        self.level_names = level_names
+        self.level_name = "mixed_all"
+        self.num_cars = int(total_cars)
+        self.difficulty = float(difficulty)
+        self.reward_weights: dict[str, float] = {}
+        k = len(level_names)
+        base = total_cars // k
+        rem = total_cars - base * k
+        self.envs: list[LevelEnv] = []
+        self.slices: list[tuple[int, int]] = []
+        self.scales: list[_RunningReturnScale] = []
+        cursor = 0
+        for i, lvl in enumerate(level_names):
+            n_i = base + (1 if i < rem else 0)
+            e = LevelEnv(
+                level_name=lvl,
+                num_cars=n_i,
+                seed=seed + i * 101,
+                difficulty=difficulty,
+                recovery_spawns=(lvl == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
+            )
+            self.envs.append(e)
+            self.slices.append((cursor, cursor + n_i))
+            self.scales.append(_RunningReturnScale(n_i, gamma=gamma))
+            cursor += n_i
+        self.sim = _SimProxy(self.num_cars)
+        self._obs = np.zeros((self.num_cars, OBS_DIM), dtype=np.float32)
+        self._rew = np.zeros(self.num_cars, dtype=np.float32)
+        self._term = np.zeros(self.num_cars, dtype=np.bool_)
+        self._trunc = np.zeros(self.num_cars, dtype=np.bool_)
+        self.ep_successes: list[float] = []
+        self.ep_returns: list[float] = []
+
+    def reset(self, seed: int | None = None) -> np.ndarray:
+        for i, (e, (s, end)) in enumerate(zip(self.envs, self.slices)):
+            o = e.reset(seed=(seed + i * 101) if seed is not None else None)
+            self._obs[s:end] = o
+            self.sim.lidar[s:end] = e.sim.lidar
+            self.sim.peri_lidar[s:end] = e.sim.peri_lidar
+        return self._obs.copy()
+
+    def randomize_procedural(self) -> np.ndarray:
+        """Randomize any procedural sub-environments (level11/level12) in-place."""
+        for e, (s, end) in zip(self.envs, self.slices):
+            if e.level_name in ("level11_vision_holes", "level12_proc_arena"):
+                o = e.randomize_layout()
+                if o is not None:
+                    self._obs[s:end] = o
+                    self.sim.lidar[s:end] = e.sim.lidar
+                    self.sim.peri_lidar[s:end] = e.sim.peri_lidar
+        return self._obs.copy()
+
+    def step(self, actions: np.ndarray):
+        terms_accum: dict[str, list[float]] = {}
+        for e, (s, end), sc in zip(self.envs, self.slices, self.scales):
+            o, r_raw, term, trunc, info = e.step(actions[s:end])
+            done = term | trunc
+            self._obs[s:end] = o
+            self._rew[s:end] = sc.normalize(r_raw, done)
+            self._term[s:end] = term
+            self._trunc[s:end] = trunc
+            self.sim.lidar[s:end] = e.sim.lidar
+            self.sim.peri_lidar[s:end] = e.sim.peri_lidar
+            for tk, tv in info.get("reward_terms", {}).items():
+                terms_accum.setdefault(tk, []).append(float(tv))
+        self.ep_successes = [float(np.mean(e.ep_successes[-64:])) for e in self.envs if e.ep_successes]
+        self.ep_returns = [float(np.mean(e.ep_returns[-64:])) for e in self.envs if e.ep_returns]
+        mean_terms = {k: float(np.mean(v)) for k, v in terms_accum.items()}
+        return self._obs.copy(), self._rew.copy(), self._term.copy(), self._trunc.copy(), {"reward_terms": mean_terms}
+
+
 def train_ppo(
     cfg: PPOConfig,
     run_dir: Path,
@@ -520,24 +642,18 @@ def train_ppo(
     replays_dir = run_dir / "replays"
 
     mixed_list = tuple(cfg.mixed_levels) if cfg.mixed_levels else ()
-    env_pool: dict[str, LevelEnv] = {}
-    obs_pool: dict[str, np.ndarray] = {}
+    mixed_env: SimultaneousMixedEnv | None = None
     if mixed_list:
-        for mi, mlvl in enumerate(mixed_list):
-            e_m = LevelEnv(
-                level_name=mlvl,
-                num_cars=cfg.num_cars,
-                seed=cfg.seed + mi * 101,
-                difficulty=cfg.difficulty,
-                reward_weights=reward_weights if mlvl == cfg.level else None,
-                recovery_spawns=(mlvl == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
-            )
-            env_pool[mlvl] = e_m
-            obs_pool[mlvl] = e_m.reset(seed=cfg.seed + mi * 101)
-        active_lvl = mixed_list[0]
-        env = env_pool[active_lvl]
+        mixed_env = SimultaneousMixedEnv(
+            level_names=mixed_list,
+            total_cars=cfg.num_cars,
+            seed=cfg.seed,
+            difficulty=cfg.difficulty,
+            gamma=cfg.gamma,
+            recovery_spawns=recovery_spawns,
+        )
+        env: Any = mixed_env
     else:
-        active_lvl = cfg.level
         env = LevelEnv(
             level_name=cfg.level,
             num_cars=cfg.num_cars,
@@ -592,7 +708,7 @@ def train_ppo(
     buf_boot = np.empty((T, N), dtype=np.float32)
 
     num_updates = max(1, cfg.total_steps // (T * N))
-    obs = obs_pool[active_lvl] if mixed_list else env.reset(seed=cfg.seed)
+    obs = env.reset(seed=cfg.seed)
     obs_norm.update(obs)
 
     t_start = time.perf_counter()
@@ -616,9 +732,10 @@ def train_ppo(
 
     # Pre-serialize static world + waypoints once for live real-time Train Studio viewing (CLI & UI!)
     from .replay import serialize_world as _serialize_world
-    _live_world = _serialize_world(env.sim)
+    _disp_env = mixed_env.envs[0] if mixed_env is not None else env
+    _live_world = _serialize_world(_disp_env.sim)
     _live_wps: list[dict[str, Any]] = []
-    if cfg.level == "level10_gauntlet":
+    if cfg.level == "level10_gauntlet" and mixed_env is None:
         from .levels import _get_gauntlet_course
         for _wi, _wp in enumerate(_get_gauntlet_course().waypoints):
             _live_wps.append({"idx": _wi, "pos": list(_wp.pos), "kind": _wp.kind, "radius": _wp.radius, "module": _wp.module})
@@ -626,25 +743,25 @@ def train_ppo(
 
     def _write_live_snapshot(state_str: str, upd_i: int, hist_list: list[dict[str, Any]], terms_d: dict[str, float], funnel: list[dict[str, Any]]) -> None:
         try:
-            sim_s = env.sim
+            view_env = mixed_env.envs[upd_i % len(mixed_env.envs)] if mixed_env is not None else env
+            sim_s = view_env.sim
             sn = min(128, sim_s.num_cars)
             pos_s = sim_s.pos[:sn]
             up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
             all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
-            # Refresh world geometry & waypoints for procedural/mixed levels
-            cur_world = serialize_world(env.sim) if (mixed_list or env.level_name in ("level11_vision_holes", "level12_proc_arena")) else _live_world
+            cur_world = _serialize_world(sim_s) if (mixed_env is not None or view_env.level_name in ("level11_vision_holes", "level12_proc_arena")) else _live_world
             cur_wps = _live_wps
-            if env.level_name == "level12_proc_arena" and env.proc_waypoints is not None:
-                cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.5, "module": f"wp{i}"} for i, wp in enumerate(env.proc_waypoints)]
-            elif env.level_name == "level10_gauntlet":
+            if view_env.level_name == "level12_proc_arena" and view_env.proc_waypoints is not None:
+                cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.5, "module": f"wp{i}"} for i, wp in enumerate(view_env.proc_waypoints)]
+            elif view_env.level_name == "level10_gauntlet":
                 from .levels import _get_gauntlet_course
                 cur_wps = [{"idx": i, "pos": list(wp.pos), "kind": wp.kind, "radius": wp.radius, "module": wp.module} for i, wp in enumerate(_get_gauntlet_course().waypoints)]
-            elif mixed_list:
+            elif mixed_env is not None:
                 cur_wps = []
             payload = {
                 "state": state_str,
                 "source": "cli",
-                "level": env.level_name,
+                "level": f"mixed:{view_env.level_name}" if mixed_env is not None else view_env.level_name,
                 "run_dir": str(run_dir),
                 "updated_at": time.time(),
                 "update": upd_i,
@@ -674,7 +791,7 @@ def train_ppo(
                     "up_y": np.round(up_s, 2).tolist(),
                     "suc": np.round(sim_s.suction_strength[:sn], 2).tolist(),
                     "hit": sim_s.hull_collision[:sn, 6].astype(np.uint8).tolist(),
-                    "wp": env.state.wp_idx[:sn].tolist(),
+                    "wp": view_env.state.wp_idx[:sn].tolist(),
                     "below_pct": round(100.0 * float(np.mean(sim_s.pos[:, 1] < -0.15)), 1),
                     "mean_up_y": round(float(np.mean(all_up)), 3),
                     "mean_spd": round(float(np.mean(np.linalg.norm(sim_s.vel, axis=1))), 2),
@@ -695,19 +812,10 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        # Multi-environment mixed rotation (every 2 updates)
-        if mixed_list and upd > 1 and (upd - 1) % 2 == 0:
-            obs_pool[active_lvl] = obs
-            next_idx = ((upd - 1) // 2) % len(mixed_list)
-            active_lvl = mixed_list[next_idx]
-            env = env_pool[active_lvl]
-            if active_lvl in ("level11_vision_holes", "level12_proc_arena"):
-                new_obs = env.randomize_layout()
-                obs = new_obs if new_obs is not None else obs_pool[active_lvl]
-            else:
-                obs = obs_pool[active_lvl]
-        # Domain-randomize procedural worlds/waypoints every 3 updates in single-level runs
-        elif not mixed_list and cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
+        # Domain-randomize procedural worlds every 3 updates (works in both simultaneous mixed & single-level runs!)
+        if mixed_env is not None and upd > 1 and (upd - 1) % 3 == 0:
+            obs = mixed_env.randomize_procedural()
+        elif mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs
@@ -870,19 +978,20 @@ def train_ppo(
                 stem = f"upd_{upd:04d}"
                 rec_path = replays_dir / stem
                 replay_files.append(f"replays/{stem}.json")
-            if mixed_list:
+            if mixed_env is not None:
                 per_env_sr: dict[str, float] = {}
                 per_env_ret: list[float] = []
                 last_ev: dict[str, Any] = {"success_rate": 0.0, "mean_return": 0.0, "features": []}
-                for mlvl in mixed_list:
+                for e_sub in mixed_env.envs:
+                    mlvl = e_sub.level_name
                     ev_m = evaluate_policy(
                         level_name=mlvl,
                         model=model,
                         obs_norm=obs_norm,
                         device=device,
-                        num_cars=max(32, cfg.eval_cars // len(mixed_list)),
+                        num_cars=max(32, cfg.eval_cars // len(mixed_env.envs)),
                         seed=cfg.eval_seed,
-                        difficulty=env_pool[mlvl].difficulty,
+                        difficulty=e_sub.difficulty,
                         record_path=rec_path if mlvl == cfg.level else None,
                         caption=f"mixed({mlvl}) | upd {upd}/{num_updates}",
                         training_time_s=elapsed,

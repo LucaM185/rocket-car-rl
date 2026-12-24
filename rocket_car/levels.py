@@ -1290,11 +1290,11 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished) & (~is_stunt_surface)
     idle_stall = (speed < 2.5) & (~finished) & (~is_stunt_surface)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
-    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
+    esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
     r_stall = (
-        -wt.get("w_stuck", 2.5) * thrust_stuck.astype(np.float32) * esc
-        - 1.2 * idle_stall.astype(np.float32) * esc
+        -wt.get("w_stuck", 1.5) * thrust_stuck.astype(np.float32) * esc
+        - 0.60 * idle_stall.astype(np.float32) * esc
     )
     # Balanced lift discovery when the next waypoint is above (jump_gap, wall_hole, curved_ramp, finish island)
     need_lift = (goals[:, 1] > pos[:, 1] + 0.8).astype(np.float32)
@@ -1510,8 +1510,8 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished)
     idle_stall = (speed < 2.5) & (~finished)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
-    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
+    esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
 
     r_prog = wt["w_progress"] * delta_prog
     r_speed = wt.get("w_speed", 0.25) * approach_spd * (1.0 - wall_hit)
@@ -1523,8 +1523,8 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_scrape = -wt["w_scrape"] * any_hull - 4.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
     r_stuck = (
-        -wt.get("w_stuck", 2.5) * thrust_stuck.astype(np.float32) * esc
-        - 1.2 * idle_stall.astype(np.float32) * esc
+        -wt.get("w_stuck", 1.5) * thrust_stuck.astype(np.float32) * esc
+        - 0.60 * idle_stall.astype(np.float32) * esc
     )
     time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
     r_succ = (
@@ -1864,8 +1864,8 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished) & (~is_suc_ex)
     idle_stall = (speed < 2.5) & (~finished) & (~is_suc_ex)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
-    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
+    esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
 
     r_prog = wt["w_progress"] * delta_dist
     r_vert = wt.get("w_vert", 3.5) * delta_vert
@@ -1885,7 +1885,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5 * non_suc
     r_stuck = (
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * esc
-        - 1.2 * idle_stall.astype(np.float32) * esc
+        - 0.60 * idle_stall.astype(np.float32) * esc
     )
     # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
     thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
