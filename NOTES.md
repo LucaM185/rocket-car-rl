@@ -211,3 +211,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
       - **`DOWN` (`Δy < -1.5 m`):** `59.6% →` **`76.2%` (`v5_best`)** (+16.6%!).
       - **`FLAT`:** `73.4% → 71.3%` · **Speed:** `6.7 → 6.9 / 7.0 m/s`.
       - **Honest gaps:** **`SUCTION = 0.0%`** (ceiling/wall suction requires rolling/inverting flush `< 0.55 m` against a surface while 75% of exercises penalize tilting, and `obs` has no suction-target cue) and **`thr = 0.247 → 0.249`** (`w_fuel = 0.12` was too mild relative to `~500` return). Live 3D Playground swapped onto `runs/level12_proc_arena_v5_generalist/best.pt`.
+- **2D XZ Look-Where-You-Move Reward (`41ce985`) & Anti-Idle / Multi-Env Mixed Run (`00d8cff`, `runs/mixed_all_v1`):**
+  - Added `_heading_vel_align_xz(quat, vel)` (`w_look = 0.12`, 2D XZ dot product of body `+Z` forward vs horizontal velocity, ignoring `Y`), stronger crash (`w_crash = 10, w_wall_hit = 2`), and escalating anti-sitting-still penalty (`-1.2 * (1 + 0.12 * stuck_steps)` for `speed < 2.5 m/s`).
+  - Added 1-click Live Environment & Model switcher (`97f955d`) sorted by highest `eval_sr` (`232d8eb`) to 3D Playground HUD.
+  - **`runs/mixed_all_v1`** (sequential 2-update rotation across all 9 environments, `11.8M` steps / `180` upd, `21m5s`, `9,641 sps`, resumed from `level12_v5_generalist/best.pt`):
+    - **Result (honest negative result):** `mixed_best = 11.6%` mean across 9 envs (`level8_overtake = 100.0%`, `level12_proc_arena = 4.7%`, others `0.0%`); `mixed_final = 0.3%`.
+    - **Root cause:** sequential single-env rotation caused catastrophic forgetting + huge cross-env reward-scale mismatch (`level1_drive` `+20` vs `level11_vision_holes` `-1,500` from `24k` wall/stuck ticks), destabilizing the shared Critic. True multi-env PPO needs **simultaneous mixed minibatches** (`N/K` cars per env inside *every* update) plus normalized per-env reward scales.
