@@ -243,3 +243,10 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - **Spin rate:** `mean |angvel| = 1.30 → 0.63 rad/s` (**`-51.5%`**), high-spin ticks (`> 2.0 rad/s`) **`21.7% → 2.0%`** (**`-90.8%`**, 11× reduction!), wall hits **`1,831 → 1,286`** (**`-29.8%`**).
     - **Navigation (already beats `v2_mlp` from scratch in half the steps!):** `UP = 40.7% → 44.3%`, `DOWN = 72.2% → 76.0%`, `FLAT = 28.2% → 33.4%`.
     - **Honest gap:** `SUCTION = 0.0%` from scratch (vs `50.3%` in `v2_mlp` which had Stage 1 `level13_suction_lab` pre-training), giving `37.9%` overall unseen SR (`39.8%` held-out eval SR, still climbing at `upd 120`). Live 3D Playground updated onto `v3_mingru/best.pt`.
+- **Viewer 60fps Fix (`4f181f1`) + Behind-Wall Evasion (`eae4267`) & `runs/level15_omni_proc_v4_mingru` (resumed from `v3_mingru/best.pt`, simultaneous mixed `level13_suction_lab + level15_omni_proc`, `7.86M` steps / `120` upd, `12.5k sps` active):**
+  - Capped real `THREE.PointLight`s at 4 per world (`39 → 4` on 27-box omni-arena) + added shortest-arc quaternion `nlerp` & position `lerp` interpolation for 30 Hz → 60/120 Hz live WebSocket updates (`live_server` profiled at `3.89 ms/tick`).
+  - Added `wall_wedged` penalty (`-2.5 * esc`) + `front_blocked` hop-over shaping (`+0.12 * vy` when center fovea `< 7 m`).
+  - **4-unseen-omni-worlds (`seeds 701..704`, `v2_mlp_old` → `v4_mingru_best`):**
+    - **Overall SR:** `48.4% →` **`54.3%`** (`+5.9%`, new best!)
+    - **`UP`:** `40.7% →` **`57.0%`** (`+16.3%`!), **`DOWN`:** `72.2% →` **`76.9%`** (`v4_final`: `79.4%`), **`FLAT`:** `28.2% →` **`36.0%`** (`+7.8%`), **`SUCTION`:** `0.0% (v3) →` **`47.7%`**.
+    - **Spin (`> 2.0 rad/s`):** `21.7% →` **`4.0%`** (`-81.6%`), **Wall hits:** `1,831 →` **`1,330`** (`-27.4%`). Live 3D Playground swapped onto `v4_mingru/best.pt`.
