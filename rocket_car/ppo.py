@@ -303,6 +303,7 @@ class PPOConfig:
     peri_dim: int = PERI_FEAT_DIM
     coord_conv: bool = False
     vision_scale: float = 1.0
+    mixed_levels: tuple[str, ...] = ()
 
 
 def benchmark_devices(obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM, batch_inf: int = 512, batch_upd: int = 2048) -> dict[str, Any]:
@@ -518,16 +519,35 @@ def train_ppo(
     run_dir.mkdir(parents=True, exist_ok=True)
     replays_dir = run_dir / "replays"
 
-    env = LevelEnv(
-        level_name=cfg.level,
-        num_cars=cfg.num_cars,
-        seed=cfg.seed,
-        difficulty=cfg.difficulty,
-        reward_weights=reward_weights,
-        recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
-    )
-    # Auto-enable CoordConv + heavy vision weighting for procedural vision levels when training fresh
-    if cfg.level in ("level11_vision_holes", "level12_proc_arena") and resume_from is None and not cfg.coord_conv:
+    mixed_list = tuple(cfg.mixed_levels) if cfg.mixed_levels else ()
+    env_pool: dict[str, LevelEnv] = {}
+    obs_pool: dict[str, np.ndarray] = {}
+    if mixed_list:
+        for mi, mlvl in enumerate(mixed_list):
+            e_m = LevelEnv(
+                level_name=mlvl,
+                num_cars=cfg.num_cars,
+                seed=cfg.seed + mi * 101,
+                difficulty=cfg.difficulty,
+                reward_weights=reward_weights if mlvl == cfg.level else None,
+                recovery_spawns=(mlvl == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
+            )
+            env_pool[mlvl] = e_m
+            obs_pool[mlvl] = e_m.reset(seed=cfg.seed + mi * 101)
+        active_lvl = mixed_list[0]
+        env = env_pool[active_lvl]
+    else:
+        active_lvl = cfg.level
+        env = LevelEnv(
+            level_name=cfg.level,
+            num_cars=cfg.num_cars,
+            seed=cfg.seed,
+            difficulty=cfg.difficulty,
+            reward_weights=reward_weights,
+            recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
+        )
+    # Auto-enable CoordConv + heavy vision weighting for procedural/mixed vision runs when training fresh
+    if (cfg.level in ("level11_vision_holes", "level12_proc_arena") or bool(mixed_list)) and resume_from is None and not cfg.coord_conv:
         cfg.coord_conv = True
         cfg.vision_dim = 32
         cfg.peri_dim = 24
@@ -552,7 +572,7 @@ def train_ppo(
         cfg.peri_dim = res_cfg.peri_dim
         cfg.vision_scale = res_cfg.vision_scale
         model = res_model
-        opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
         obs_norm = res_norm
         if verbose:
             print(f"[PPO] Resumed weights & obs_norm from {resume_from} (coord_conv={cfg.coord_conv}, vision={cfg.vision_dim}+{cfg.peri_dim})")
@@ -572,7 +592,7 @@ def train_ppo(
     buf_boot = np.empty((T, N), dtype=np.float32)
 
     num_updates = max(1, cfg.total_steps // (T * N))
-    obs = env.reset(seed=cfg.seed)
+    obs = obs_pool[active_lvl] if mixed_list else env.reset(seed=cfg.seed)
     obs_norm.update(obs)
 
     t_start = time.perf_counter()
@@ -611,15 +631,20 @@ def train_ppo(
             pos_s = sim_s.pos[:sn]
             up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
             all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
-            # Refresh world geometry & waypoints for procedural levels
-            cur_world = serialize_world(env.sim) if cfg.level in ("level11_vision_holes", "level12_proc_arena") else _live_world
+            # Refresh world geometry & waypoints for procedural/mixed levels
+            cur_world = serialize_world(env.sim) if (mixed_list or env.level_name in ("level11_vision_holes", "level12_proc_arena")) else _live_world
             cur_wps = _live_wps
-            if cfg.level == "level12_proc_arena" and env.proc_waypoints is not None:
-                cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.8, "module": f"wp{i}"} for i, wp in enumerate(env.proc_waypoints)]
+            if env.level_name == "level12_proc_arena" and env.proc_waypoints is not None:
+                cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.5, "module": f"wp{i}"} for i, wp in enumerate(env.proc_waypoints)]
+            elif env.level_name == "level10_gauntlet":
+                from .levels import _get_gauntlet_course
+                cur_wps = [{"idx": i, "pos": list(wp.pos), "kind": wp.kind, "radius": wp.radius, "module": wp.module} for i, wp in enumerate(_get_gauntlet_course().waypoints)]
+            elif mixed_list:
+                cur_wps = []
             payload = {
                 "state": state_str,
                 "source": "cli",
-                "level": cfg.level,
+                "level": env.level_name,
                 "run_dir": str(run_dir),
                 "updated_at": time.time(),
                 "update": upd_i,
@@ -670,8 +695,19 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        # Domain-randomize procedural worlds/waypoints every 3 updates for strong zero-shot generalization
-        if cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
+        # Multi-environment mixed rotation (every 2 updates)
+        if mixed_list and upd > 1 and (upd - 1) % 2 == 0:
+            obs_pool[active_lvl] = obs
+            next_idx = ((upd - 1) // 2) % len(mixed_list)
+            active_lvl = mixed_list[next_idx]
+            env = env_pool[active_lvl]
+            if active_lvl in ("level11_vision_holes", "level12_proc_arena"):
+                new_obs = env.randomize_layout()
+                obs = new_obs if new_obs is not None else obs_pool[active_lvl]
+            else:
+                obs = obs_pool[active_lvl]
+        # Domain-randomize procedural worlds/waypoints every 3 updates in single-level runs
+        elif not mixed_list and cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs
@@ -834,18 +870,46 @@ def train_ppo(
                 stem = f"upd_{upd:04d}"
                 rec_path = replays_dir / stem
                 replay_files.append(f"replays/{stem}.json")
-            ev = evaluate_policy(
-                level_name=cfg.level,
-                model=model,
-                obs_norm=obs_norm,
-                device=device,
-                num_cars=cfg.eval_cars,
-                seed=cfg.eval_seed,
-                difficulty=env.difficulty,
-                record_path=rec_path,
-                caption=f"{cfg.level} | upd {upd}/{num_updates} | diff={env.difficulty:.2f}",
-                training_time_s=elapsed,
-            )
+            if mixed_list:
+                per_env_sr: dict[str, float] = {}
+                per_env_ret: list[float] = []
+                last_ev: dict[str, Any] = {"success_rate": 0.0, "mean_return": 0.0, "features": []}
+                for mlvl in mixed_list:
+                    ev_m = evaluate_policy(
+                        level_name=mlvl,
+                        model=model,
+                        obs_norm=obs_norm,
+                        device=device,
+                        num_cars=max(32, cfg.eval_cars // len(mixed_list)),
+                        seed=cfg.eval_seed,
+                        difficulty=env_pool[mlvl].difficulty,
+                        record_path=rec_path if mlvl == cfg.level else None,
+                        caption=f"mixed({mlvl}) | upd {upd}/{num_updates}",
+                        training_time_s=elapsed,
+                    )
+                    per_env_sr[mlvl] = float(ev_m["success_rate"])
+                    per_env_ret.append(float(ev_m["mean_return"]))
+                    if mlvl == cfg.level:
+                        last_ev = ev_m
+                ev = {
+                    "success_rate": float(np.mean(list(per_env_sr.values()))),
+                    "mean_return": float(np.mean(per_env_ret)),
+                    "features": last_ev.get("features", []),
+                    "per_env_sr": per_env_sr,
+                }
+            else:
+                ev = evaluate_policy(
+                    level_name=cfg.level,
+                    model=model,
+                    obs_norm=obs_norm,
+                    device=device,
+                    num_cars=cfg.eval_cars,
+                    seed=cfg.eval_seed,
+                    difficulty=env.difficulty,
+                    record_path=rec_path,
+                    caption=f"{cfg.level} | upd {upd}/{num_updates} | diff={env.difficulty:.2f}",
+                    training_time_s=elapsed,
+                )
             eval_sr = ev["success_rate"]
             if eval_sr >= best_sr:
                 best_sr = eval_sr

@@ -134,6 +134,26 @@ def _body_right_y(quat: np.ndarray) -> np.ndarray:
     return 2.0 * (qx * qy + qw * qz)
 
 
+def _heading_vel_align_xz(quat: np.ndarray, vel: np.ndarray) -> np.ndarray:
+    """2D XZ dot product between car's forward orientation (+Z) and horizontal velocity direction.
+
+    Ignores height (Y) completely. Scaled smoothly to 0 when nearly stationary (h_spd < 5 m/s)
+    so standing still cannot farm it. Returns values in [-1, +1].
+    """
+    qw, qx, qy, qz = quat[:, 0], quat[:, 1], quat[:, 2], quat[:, 3]
+    fwd_x = 2.0 * (qx * qz + qw * qy)
+    fwd_z = 1.0 - 2.0 * (qx * qx + qy * qy)
+    fwd_norm = np.hypot(fwd_x, fwd_z).astype(np.float32) + np.float32(1e-5)
+    fx = fwd_x / fwd_norm
+    fz = fwd_z / fwd_norm
+    vx = vel[:, 0]
+    vz = vel[:, 2]
+    h_spd = np.hypot(vx, vz).astype(np.float32)
+    dot = (fx * vx + fz * vz) / (h_spd + np.float32(1e-5))
+    gate = np.clip((h_spd - np.float32(0.5)) / np.float32(4.5), np.float32(0.0), np.float32(1.0))
+    return (np.clip(dot, np.float32(-1.0), np.float32(1.0)) * gate).astype(np.float32)
+
+
 def _is_upright_stable(sim: RocketCarSim, up_y_min: float = 0.85, max_speed: float = 6.0) -> np.ndarray:
     up_y = _body_up_y(sim.quat)
     n_wheels = np.sum(sim.wheel_contact > 0.5, axis=1)
@@ -1253,8 +1273,9 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_vert = 1.6 * delta_vert
     r_stage = wt["w_stage"] * advance_mask.astype(np.float32)
     r_suction = wt["w_suction"] * suc * is_stunt_surface.astype(np.float32) * 0.35
-    # Encourage straight driving while moving, without paralyzing takeoff/jumps/slalom hops
+    # Encourage straight driving while moving + 2D XZ look-where-you-move alignment
     r_straight = wt.get("w_straight", 0.03) * align * is_flat_surface.astype(np.float32) * np.minimum(speed / 6.0, 1.0)
+    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_stunt
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * non_stunt * 0.55
     r_scrape = -wt.get("w_scrape", 0.80) * any_hull * non_stunt - 8.0 * roof_hit * non_stunt - 4.0 * roof_hit * is_stunt_surface.astype(np.float32) - 16.0 * belly_fail.astype(np.float32)
     r_wall = -wt.get("w_wall_hit", 4.00) * wall_hit * non_stunt - 1.5 * env.sim.hull_collision[:, 0] * is_stunt_surface.astype(np.float32)
@@ -1289,13 +1310,14 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_speed + r_flip + r_scrape + r_wall + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_stage + r_suction + r_straight + r_look + r_speed + r_flip + r_scrape + r_wall + r_crash + r_stall + r_lift + r_below + r_recover + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
         "stage": r_stage,
         "suction": r_suction,
         "straight": r_straight,
+        "look_xz": r_look,
         "speed": r_speed,
         "flip_pen": r_flip,
         "scrape_pen": r_scrape,
@@ -1491,6 +1513,7 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
 
     r_prog = wt["w_progress"] * delta_prog
     r_speed = wt.get("w_speed", 0.25) * approach_spd * (1.0 - wall_hit)
+    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel)
     gate_spd_bonus = 15.0 * np.clip(vel[:, 2] / 18.0, 0.0, 1.0).astype(np.float32)
     r_gate = (wt["w_gate"] + gate_spd_bonus) * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
@@ -1510,10 +1533,11 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(delta_prog, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_speed + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_speed + r_look + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "speed": r_speed,
+        "look_xz": r_look,
         "gate": r_gate,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
@@ -1851,6 +1875,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Strong penalty for parking directly above/below target with wrong altitude!
     r_vert_park = -1.2 * (vert_blocked & (speed < 2.5)).astype(np.float32)
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
+    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc
     r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
     r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash) * non_suc
     r_scrape = -wt["w_scrape"] * any_hull * non_suc - 3.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
@@ -1874,7 +1899,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_look + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
@@ -1882,6 +1907,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         "suction": r_suction,
         "vert_park": r_vert_park,
         "speed": r_speed,
+        "look_xz": r_look,
         "fuel_pen": r_fuel,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
@@ -1999,6 +2025,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_suction": WeightBound(0.0, 6.0, 2.5, "Suction engagement reward on wall/ceiling sections"),
             "w_flip": WeightBound(0.0, 4.0, 0.45, "Anti-tilt/flip penalty on non-stunt sections"),
             "w_straight": WeightBound(0.0, 0.3, 0.03, "Heading straightness reward while moving toward waypoint"),
+            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
             "w_scrape": WeightBound(0.0, 3.0, 0.80, "Hard hull-scraping penalty on non-stunt sections"),
             "w_wall_hit": WeightBound(0.0, 10.0, 4.00, "Very hard per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 25.0, 14.0, "Very hard wall/obstacle impact crash penalty"),
@@ -2018,6 +2045,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.5, "Privileged potential-based progress toward next random hole (obs stays vision-only)"),
             "w_speed": WeightBound(0.0, 0.8, 0.25, "Strong approach-speed reward toward next random hole"),
+            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
             "w_gate": WeightBound(5.0, 80.0, 45.0, "High bonus per random wall hole cleared (+ speed bonus)"),
             "w_wall_hit": WeightBound(0.0, 10.0, 0.60, "Per-step penalty for hitting any wall (F/B/L/R)"),
             "w_crash": WeightBound(0.0, 20.0, 2.5, "High-speed wall impact crash penalty"),
@@ -2039,6 +2067,7 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_progress": WeightBound(0.5, 5.0, 2.8, "Delta-distance progress to active random 3D waypoint"),
             "w_vert": WeightBound(0.5, 8.0, 3.5, "Potential-based vertical altitude delta reward (UP & DOWN)"),
             "w_speed": WeightBound(0.0, 1.0, 0.45, "Strong approach-speed reward toward target"),
+            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
             "w_suction": WeightBound(0.0, 5.0, 1.8, "Suction engagement reward on random wall/ceiling suction exercises"),
             "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty (encourages wheels & suction over constant rockets)"),
             "w_stage": WeightBound(10.0, 100.0, 50.0, "Unused in 1-step mode (kept for compat)"),

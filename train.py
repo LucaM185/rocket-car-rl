@@ -26,11 +26,30 @@ def main() -> None:
     p.add_argument("--eval-interval", type=int, default=8)
     p.add_argument("--replay-interval", type=int, default=16)
     p.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to resume weights & obs_norm from")
+    p.add_argument("--mixed", action="store_true", help="Train one unified generalist policy cycling across all training environments")
+    p.add_argument("--mixed-levels", type=str, default=None, help="Comma-separated list of levels for --mixed")
     args = p.parse_args()
 
-    run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / f"{args.level}_seed{args.seed}"
+    mixed_levels: tuple[str, ...] = ()
+    if args.mixed or args.mixed_levels:
+        if args.mixed_levels:
+            mixed_levels = tuple(x.strip() for x in args.mixed_levels.split(",") if x.strip() in LEVEL_SPECS)
+        else:
+            mixed_levels = (
+                "level1_drive",
+                "level2_wall_jump",
+                "level6_ceiling",
+                "level7_parking",
+                "level8_overtake",
+                "level9_pole_chase",
+                "level10_gauntlet",
+                "level11_vision_holes",
+                "level12_proc_arena",
+            )
+
+    run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / (f"mixed_all_seed{args.seed}" if mixed_levels else f"{args.level}_seed{args.seed}")
     cfg = PPOConfig(
-        level=args.level,
+        level=args.level if not mixed_levels else mixed_levels[-1],
         seed=args.seed,
         num_cars=args.num_cars,
         rollout_steps=args.rollout_steps,
@@ -43,6 +62,7 @@ def main() -> None:
         curriculum=not args.no_curriculum,
         eval_interval=args.eval_interval,
         replay_interval=args.replay_interval,
+        mixed_levels=mixed_levels,
     )
     resume_path = Path(args.resume) if args.resume else None
     summary = train_ppo(cfg, run_dir=run_dir, verbose=True, record_replays=not args.no_replays, resume_from=resume_path)
