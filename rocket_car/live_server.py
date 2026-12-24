@@ -66,15 +66,35 @@ def _list_checkpoints() -> list[dict[str, Any]]:
     runs_dir = Path("runs")
     if not runs_dir.exists():
         return out
-    for p in sorted(runs_dir.glob("*/*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
+    sr_cache: dict[Path, float] = {}
+    for p in runs_dir.glob("*/*.pt"):
+        run_dir = p.parent
+        if run_dir not in sr_cache:
+            sr = -1.0
+            mp = run_dir / "metrics.json"
+            if mp.exists():
+                try:
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                    sr = float(m.get("best_eval_sr", -1.0))
+                except Exception:
+                    pass
+            sr_cache[run_dir] = sr
+        sr = sr_cache[run_dir]
+        sr_tag = f" ({sr * 100:.0f}%)" if sr >= 0.0 else ""
         out.append(
             {
                 "path": str(p),
-                "label": f"{p.parent.name}/{p.name}",
-                "run": p.parent.name,
+                "label": f"{run_dir.name}/{p.name}{sr_tag}",
+                "run": run_dir.name,
                 "name": p.name,
+                "eval_sr": sr,
+                "_mtime": p.stat().st_mtime,
             }
         )
+    # Sort by highest eval_sr first (preferring best.pt over final.pt on ties), then newest
+    out.sort(key=lambda x: (x["eval_sr"], 1 if x["name"] == "best.pt" else 0, x["_mtime"]), reverse=True)
+    for item in out:
+        item.pop("_mtime", None)
     return out
 
 
