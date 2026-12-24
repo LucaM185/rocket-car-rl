@@ -277,10 +277,13 @@ class LevelEnv:
         if self.level_name == "level12_proc_arena":
             self._assign_proc_targets(all_mask)
             self.sim.sync_pole_obs()
+        if self.level_name in ("level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
+            self._assign_new_proc_targets(all_mask)
+            self.sim.sync_pole_obs()
         return obs
 
     def randomize_layout(self, seed: int | None = None) -> np.ndarray | None:
-        """Procedurally randomize geometry/waypoints in place (level11_vision_holes & level12_proc_arena)."""
+        """Procedurally randomize geometry/waypoints in place (level11..level15)."""
         rng = np.random.default_rng(seed) if seed is not None else self._pole_rng
         if self.level_name == "level11_vision_holes":
             holes = randomize_vision_holes(self.world, self.sim._geom, rng, self.difficulty)
@@ -290,7 +293,28 @@ class LevelEnv:
             wps = randomize_proc_arena(self.world, self.sim._geom, rng, self.difficulty)
             self.proc_waypoints = np.array(wps, dtype=np.float32)
             return self.reset()
+        if self.level_name == "level13_suction_lab":
+            randomize_suction_lab(self.world, self.sim._geom, rng, self.difficulty)
+            return self.reset()
+        if self.level_name == "level14_vertical_nav":
+            randomize_vertical_nav(self.world, self.sim._geom, rng, self.difficulty)
+            return self.reset()
+        if self.level_name == "level15_omni_proc":
+            randomize_omni_proc(self.world, self.sim._geom, rng, self.difficulty)
+            return self.reset()
         return None
+
+    def _assign_new_proc_targets(self, mask: np.ndarray) -> None:
+        """Assign 1-step procedural exercises for level13 (suction), level14 (vertical), and level15 (omni)."""
+        idxs = np.nonzero(mask)[0]
+        if idxs.size == 0:
+            return
+        if self.level_name == "level13_suction_lab":
+            assign_suction_lab_exercises(self.world, self.sim, self.state, idxs, self._pole_rng)
+        elif self.level_name == "level14_vertical_nav":
+            assign_vertical_nav_exercises(self.world, self.sim, self.state, idxs, self._pole_rng)
+        elif self.level_name == "level15_omni_proc":
+            assign_omni_proc_exercises(self.world, self.sim, self.state, idxs, self._pole_rng)
 
     def _assign_proc_targets(self, mask: np.ndarray) -> None:
         """Assign each car in `mask` ONE focused 1-step 3D exercise (islands/air/floor + 25% random suction)."""
@@ -544,6 +568,9 @@ class LevelEnv:
         self.state.reset_mask(mask, self.sim.pos, self.goal_np)
         if self.level_name == "level12_proc_arena":
             self._assign_proc_targets(mask)
+            self.sim.sync_pole_obs()
+        if self.level_name in ("level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
+            self._assign_new_proc_targets(mask)
             self.sim.sync_pole_obs()
         if self.level_name == "level10_gauntlet":
             self._sync_gauntlet_waypoints(mask)
@@ -1926,6 +1953,570 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     return rew, terms, finished, fail
 
 
+# ---------------------------------------------------------------------------
+# Level 13: Procedural Suction Lab (Ceilings, Vertical Walls, Curved Arc Ramp)
+# ---------------------------------------------------------------------------
+_SL_HALF: float = 30.0
+
+
+def _sample_suction_lab_boxes(
+    rng: np.random.Generator, difficulty: float = 0.0
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], int]]:
+    """3 random overhead ceilings + 4 random vertical suction walls."""
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float], int]] = []
+    # 3 random overhead ceiling slabs (y = 4.6..7.2m)
+    ceil_anchors = [(-12.0, -8.0), (12.0, -8.0), (0.0, 12.0)]
+    for ax, az in ceil_anchors:
+        cx = ax + float(rng.uniform(-4.0, 4.0))
+        cz = az + float(rng.uniform(-4.0, 4.0))
+        cy = float(rng.uniform(4.8, 6.8 + 1.0 * d))
+        hx = float(rng.uniform(5.5, 8.0))
+        hz = float(rng.uniform(5.5, 8.0))
+        boxes.append(((cx, cy, cz), (hx, 0.45, hz), 1))
+    # 4 random tall vertical suction walls (height 6.5..8.5m)
+    wall_anchors = [(-16.0, 8.0, False), (16.0, 8.0, False), (0.0, -20.0, True), (0.0, 22.0, True)]
+    for ax, az, orient_x in wall_anchors:
+        wx = ax + float(rng.uniform(-3.0, 3.0))
+        wz = az + float(rng.uniform(-3.0, 3.0))
+        span = float(rng.uniform(6.5, 9.5))
+        h = float(rng.uniform(3.6, 4.6))
+        hx, hz = (span, 0.55) if orient_x else (0.55, span)
+        boxes.append(((wx, h, wz), (hx, h, hz), 1))
+    return boxes
+
+
+def randomize_suction_lab(
+    world: WorldGeometry,
+    sim_geom: dict[str, np.ndarray] | None,
+    rng: np.random.Generator,
+    difficulty: float = 0.0,
+) -> None:
+    boxes = _sample_suction_lab_boxes(rng, difficulty)
+    for k, (center, half, flags) in enumerate(boxes):
+        b_idx = 5 + k
+        if b_idx < len(world._boxes):
+            world._boxes[b_idx] = (center, half, (0.0, 0.0, 0.0), flags)
+            if sim_geom is not None and b_idx < sim_geom["box_center"].shape[0]:
+                sim_geom["box_center"][b_idx] = np.array(center, dtype=np.float32)
+                sim_geom["box_half"][b_idx] = np.array(half, dtype=np.float32)
+
+
+def _suction_lab_anchors(world: WorldGeometry) -> list[tuple[tuple[float, float, float], tuple[float, float, float], float]]:
+    """Return list of (spawn_pos, target_pos, spawn_yaw) suction exercises for level13."""
+    anchors: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    # Ceilings: boxes 5..7 (spawn beneath/nearby, target on underside of ceiling)
+    for idx in range(5, min(8, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+        ceil_bot = cy - float(h[1]) - 0.55
+        anchors.append(((cx, 0.72, cz - 7.5), (cx, ceil_bot, cz), 0.0))
+        anchors.append(((cx, 0.72, cz + 7.5), (cx, ceil_bot, cz), math.pi))
+    # Vertical walls: boxes 8..11 (spawn facing wall, target high on wall face)
+    for idx in range(8, min(12, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        wx, wy, wz = float(c[0]), float(c[1]), float(c[2])
+        if h[0] > h[2]:
+            face_z = wz - float(h[2]) - 0.65 if wz > 0 else wz + float(h[2]) + 0.65
+            sp_z = face_z - 7.5 if wz > 0 else face_z + 7.5
+            yaw = 0.0 if wz > 0 else math.pi
+            anchors.append(((wx, 0.72, sp_z), (wx, wy + 0.6, face_z), yaw))
+        else:
+            face_x = wx - float(h[0]) - 0.65 if wx > 0 else wx + float(h[0]) + 0.65
+            sp_x = face_x - 7.5 if wx > 0 else face_x + 7.5
+            yaw = 0.5 * math.pi if wx > 0 else -0.5 * math.pi
+            anchors.append(((sp_x, 0.72, wz), (face_x, wy + 0.6, wz), yaw))
+    return anchors
+
+
+def assign_suction_lab_exercises(world: WorldGeometry, sim: RocketCarSim, state: LevelState, idxs: np.ndarray, rng: np.random.Generator) -> None:
+    anchors = _suction_lab_anchors(world)
+    if not anchors:
+        return
+    for ci in idxs:
+        ci_i = int(ci)
+        sp, tp, yaw = anchors[int(rng.integers(0, len(anchors)))]
+        sim.pos[ci_i, 0] = sp[0] + float(rng.uniform(-2.0, 2.0))
+        sim.pos[ci_i, 1] = sp[1]
+        sim.pos[ci_i, 2] = sp[2] + float(rng.uniform(-2.0, 2.0))
+        y_j = yaw + float(rng.uniform(-0.35, 0.35))
+        sim.quat[ci_i, :] = np.array([math.cos(0.5 * y_j), 0.0, math.sin(0.5 * y_j), 0.0], dtype=np.float32)
+        pt = np.array([tp[0] + float(rng.uniform(-2.0, 2.0)), tp[1], tp[2] + float(rng.uniform(-1.5, 1.5))], dtype=np.float32)
+        sim.car_goals[ci_i, :] = pt
+        state.side_at_gate[ci_i] = True
+        d0 = float(np.linalg.norm(sim.pos[ci_i] - pt))
+        state.prev_dist[ci_i] = d0
+        state.prev_vert_err[ci_i] = abs(float(pt[1]) - float(sim.pos[ci_i, 1]))
+        state.prev_h_cap[ci_i] = max(8.0, d0)
+
+
+def _build_level13(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    """Procedural Suction Lab: 3 random overhead ceilings + 4 vertical walls + curved transition ramp."""
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(_SL_HALF, 0.5, _SL_HALF), flags=0)
+    w.add_box(center=(-(_SL_HALF + 0.5), 4.5, 0.0), half_extents=(0.5, 4.5, _SL_HALF + 1.0), flags=1)
+    w.add_box(center=((_SL_HALF + 0.5), 4.5, 0.0), half_extents=(0.5, 4.5, _SL_HALF + 1.0), flags=1)
+    w.add_box(center=(0.0, 4.5, -(_SL_HALF + 0.5)), half_extents=(_SL_HALF + 1.0, 4.5, 0.5), flags=1)
+    w.add_box(center=(0.0, 4.5, (_SL_HALF + 0.5)), half_extents=(_SL_HALF + 1.0, 4.5, 0.5), flags=1)
+    rng = np.random.default_rng(13131)
+    for center, half, flags in _sample_suction_lab_boxes(rng, difficulty):
+        w.add_box(center=center, half_extents=half, flags=flags)
+    # Curved cylindrical arc ramp smoothly curving from floor y=0 (theta=pi) up to vertical/ceiling!
+    w.add_arc(center=(0.0, 7.85, 14.0), radius=7.5, width=10.0, thickness=0.7, theta_min=0.40 * math.pi, theta_max=1.0 * math.pi, flags=0)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 0.0), spawn_pos_noise=1.5, spawn_yaw_noise=0.4, goal_pos=(0.0, 5.2, 12.0), goal_radius=3.5, max_episode_steps=180)
+    return w, cfg
+
+
+def _rew_level13(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    vel = env.sim.vel
+    quat = env.sim.quat
+    suc = env.sim.suction_strength
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
+
+    goals = env.sim.car_goals
+    diff = goals - pos
+    dist = np.linalg.norm(diff, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -5.0, 5.0).astype(np.float32)
+    env.state.prev_dist = dist
+
+    dy = (goals[:, 1] - pos[:, 1]).astype(np.float32)
+    vert_err = np.abs(dy)
+    delta_vert = np.clip(env.state.prev_vert_err - vert_err, -3.0, 3.0).astype(np.float32)
+    env.state.prev_vert_err = vert_err
+
+    dir_g = diff / (dist[:, None] + 1e-4)
+    approach_spd = np.clip(np.sum(vel * dir_g, axis=1), 0.0, 35.0).astype(np.float32)
+
+    # Fixed objective: reach target on wall/ceiling WHILE engaging suction (suc >= 0.25)
+    in_zone = dist <= env.config.goal_radius
+    finished = in_zone & (suc >= 0.25) & (~fell_mask)
+    env.state.wp_idx = np.where(finished, 1, env.state.wp_idx)
+    env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+
+    # Reward suction strongly (especially off the ground y > 1.2m or near target!)
+    elevated_suc = ((pos[:, 1] > 1.2) | (dist < 8.0)).astype(np.float32)
+    r_suction = wt["w_suction"] * suc * (0.25 + 0.75 * elevated_suc)
+    r_prog = wt["w_progress"] * delta_dist
+    r_vert = wt["w_vert"] * delta_vert
+    r_speed = wt["w_speed"] * approach_spd
+    r_look = wt["w_look"] * _heading_vel_align_xz(quat, vel)
+    thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
+    r_fuel = -wt["w_fuel"] * thr_mean_sq
+
+    # Anti-sitting-still on the floor
+    idle_stall = (speed < 2.0) & (suc < 0.2) & (~finished)
+    env.state.stuck_steps = np.where(idle_stall, np.minimum(env.state.stuck_steps + 1, 40), 0)
+    r_stuck = -0.50 * idle_stall.astype(np.float32) * (1.0 + 0.04 * env.state.stuck_steps.astype(np.float32))
+
+    elapsed_s = np.maximum(env.state.sim_time, 0.5)
+    eff_speed = env.state.prev_h_cap / elapsed_s
+    speed_bonus = 140.0 * np.clip(eff_speed / 14.0, 0.0, 1.5).astype(np.float32)
+    r_succ = (wt["w_success"] + speed_bonus) * finished.astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_vert + r_suction + r_speed + r_look + r_fuel + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog, "vert": r_vert, "suction": r_suction, "speed": r_speed,
+        "look_xz": r_look, "fuel_pen": r_fuel, "stuck_pen": r_stuck,
+        "success": r_succ, "fall": r_fall, "time": r_time, "ctrl": r_ctrl,
+    }
+    fail = np.zeros_like(finished)
+    return rew, terms, finished, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 14: Procedural Vertical Navigation (ON TOP & BELOW Stacked Platforms)
+# ---------------------------------------------------------------------------
+_VN_HALF: float = 32.0
+
+
+def _sample_vertical_nav_boxes(
+    rng: np.random.Generator, difficulty: float = 0.0
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], int]]:
+    """9 staggered stacked decks across 3 height tiers (3.4m, 6.8m, 10.2m) creating real overhangs & shafts."""
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float], int]] = []
+    tiers = (3.4, 6.8, 10.2 + 1.0 * d)
+    for ti, base_y in enumerate(tiers):
+        placed: list[tuple[float, float, float, float]] = []
+        for k in range(3):
+            hx = float(rng.uniform(5.2, 7.8))
+            hz = float(rng.uniform(5.2, 7.8))
+            cx, cz = (k - 1) * 14.0, (ti - 1) * 10.0
+            for _try in range(20):
+                tx = float(rng.uniform(-22.0, 22.0))
+                tz = float(rng.uniform(-22.0, 22.0))
+                if all(abs(tx - px) > (hx + phx + 2.5) or abs(tz - pz) > (hz + phz + 2.5) for px, pz, phx, phz in placed):
+                    cx, cz = tx, tz
+                    break
+            placed.append((cx, cz, hx, hz))
+            top_y = base_y + float(rng.uniform(-0.35, 0.35))
+            boxes.append(((cx, top_y - 0.5, cz), (hx, 0.5, hz), 1))
+    return boxes
+
+
+def randomize_vertical_nav(
+    world: WorldGeometry,
+    sim_geom: dict[str, np.ndarray] | None,
+    rng: np.random.Generator,
+    difficulty: float = 0.0,
+) -> None:
+    boxes = _sample_vertical_nav_boxes(rng, difficulty)
+    for k, (center, half, flags) in enumerate(boxes):
+        b_idx = 5 + k
+        if b_idx < len(world._boxes):
+            world._boxes[b_idx] = (center, half, (0.0, 0.0, 0.0), flags)
+            if sim_geom is not None and b_idx < sim_geom["box_center"].shape[0]:
+                sim_geom["box_center"][b_idx] = np.array(center, dtype=np.float32)
+                sim_geom["box_half"][b_idx] = np.array(half, dtype=np.float32)
+
+
+def assign_vertical_nav_exercises(world: WorldGeometry, sim: RocketCarSim, state: LevelState, idxs: np.ndarray, rng: np.random.Generator) -> None:
+    """50% UP (below overhang -> on top of high deck), 50% DOWN (on top of high deck -> below overhang / lower deck)."""
+    decks: list[tuple[float, float, float, float, float]] = []  # (cx, top_y, cz, hx, hz)
+    for idx in range(5, min(14, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        decks.append((float(c[0]), float(c[1] + h[1]), float(c[2]), float(h[0]), float(h[2])))
+    if not decks:
+        return
+    for ci in idxs:
+        ci_i = int(ci)
+        go_up = bool(rng.random() < 0.5)
+        if go_up:
+            # Pick a high deck as target (ON TOP), spawn BELOW on floor or lower deck (often near/under overhang!)
+            td = decks[int(rng.integers(0, len(decks)))]
+            tx = td[0] + float(rng.uniform(-td[3] * 0.55, td[3] * 0.55))
+            tz = td[2] + float(rng.uniform(-td[4] * 0.55, td[4] * 0.55))
+            ty = td[1] + 0.85
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad = float(rng.uniform(8.0, 16.0))
+            sx = float(np.clip(td[0] + math.cos(ang) * rad, -26.0, 26.0))
+            sz = float(np.clip(td[2] + math.sin(ang) * rad, -26.0, 26.0))
+            sy = 0.72
+        else:
+            # Pick a high deck (Tier 2 or 3) to spawn ON TOP, target BELOW on floor (often under an overhang!)
+            hi_decks = [d for d in decks if d[1] >= 5.5] or decks
+            sd = hi_decks[int(rng.integers(0, len(hi_decks)))]
+            sx = sd[0] + float(rng.uniform(-sd[3] * 0.5, sd[3] * 0.5))
+            sz = sd[2] + float(rng.uniform(-sd[4] * 0.5, sd[4] * 0.5))
+            sy = sd[1] + 0.72
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad = float(rng.uniform(8.0, 18.0))
+            tx = float(np.clip(sd[0] + math.cos(ang) * rad, -26.0, 26.0))
+            tz = float(np.clip(sd[2] + math.sin(ang) * rad, -26.0, 26.0))
+            ty = 0.85
+        sim.pos[ci_i, :] = np.array([sx, sy, sz], dtype=np.float32)
+        yaw = math.atan2(tx - sx, tz - sz) + float(rng.uniform(-0.8, 0.8))
+        sim.quat[ci_i, :] = np.array([math.cos(0.5 * yaw), 0.0, math.sin(0.5 * yaw), 0.0], dtype=np.float32)
+        pt = np.array([tx, ty, tz], dtype=np.float32)
+        sim.car_goals[ci_i, :] = pt
+        state.side_at_gate[ci_i] = False
+        d0 = float(np.linalg.norm(sim.pos[ci_i] - pt))
+        state.prev_dist[ci_i] = d0
+        state.prev_vert_err[ci_i] = abs(float(pt[1]) - sy)
+        state.prev_h_cap[ci_i] = max(10.0, d0)
+
+
+def _build_level14(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    """Procedural Multi-Tier Vertical Navigation Arena (9 staggered decks across 3 heights)."""
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(_VN_HALF, 0.5, _VN_HALF), flags=0)
+    w.add_box(center=(-(_VN_HALF + 0.5), 6.0, 0.0), half_extents=(0.5, 6.0, _VN_HALF + 1.0), flags=1)
+    w.add_box(center=((_VN_HALF + 0.5), 6.0, 0.0), half_extents=(0.5, 6.0, _VN_HALF + 1.0), flags=1)
+    w.add_box(center=(0.0, 6.0, -(_VN_HALF + 0.5)), half_extents=(_VN_HALF + 1.0, 6.0, 0.5), flags=1)
+    w.add_box(center=(0.0, 6.0, (_VN_HALF + 0.5)), half_extents=(_VN_HALF + 1.0, 6.0, 0.5), flags=1)
+    rng = np.random.default_rng(14141)
+    for center, half, flags in _sample_vertical_nav_boxes(rng, difficulty):
+        w.add_box(center=center, half_extents=half, flags=flags)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, 0.0), spawn_pos_noise=1.5, spawn_yaw_noise=math.pi, goal_pos=(0.0, 7.6, 12.0), goal_radius=3.5, max_episode_steps=180)
+    return w, cfg
+
+
+def _rew_level14(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    wt = env.reward_weights
+    pos = env.sim.pos
+    vel = env.sim.vel
+    quat = env.sim.quat
+    up_y = _body_up_y(quat)
+    speed = np.linalg.norm(vel, axis=1).astype(np.float32)
+
+    goals = env.sim.car_goals
+    diff = goals - pos
+    dist = np.linalg.norm(diff, axis=1).astype(np.float32)
+    delta_dist = np.clip(env.state.prev_dist - dist, -6.0, 6.0).astype(np.float32)
+    env.state.prev_dist = dist
+
+    dy = (goals[:, 1] - pos[:, 1]).astype(np.float32)
+    vert_err = np.abs(dy)
+    delta_vert = np.clip(env.state.prev_vert_err - vert_err, -3.5, 3.5).astype(np.float32)
+    env.state.prev_vert_err = vert_err
+
+    h_dist = np.hypot(diff[:, 0], diff[:, 2]).astype(np.float32)
+    dir_g = diff / (dist[:, None] + 1e-4)
+    approach_spd = np.clip(np.sum(vel * dir_g, axis=1), 0.0, 40.0).astype(np.float32)
+    vert_blocked = (vert_err >= 1.5) & (h_dist < 6.5)
+    lift_thr_min = np.minimum(env.sim.thruster_level[:, 4], env.sim.thruster_level[:, 5])
+
+    inverted = up_y < -0.25
+    env.state.inverted_steps = np.where(inverted, env.state.inverted_steps + 1, 0)
+    belly_fail = env.state.inverted_steps >= 30
+
+    wall_hit = np.maximum.reduce([
+        env.sim.hull_collision[:, 0], env.sim.hull_collision[:, 1],
+        env.sim.hull_collision[:, 2], env.sim.hull_collision[:, 3],
+    ])
+    roof_hit = env.sim.hull_collision[:, 4]
+    any_hull = env.sim.hull_collision[:, 6]
+    pre_speed = np.linalg.norm(pre_vel, axis=1).astype(np.float32)
+    speed_drop = np.maximum(0.0, pre_speed - speed).astype(np.float32)
+    hard_crash = ((any_hull > 0.5) & (speed_drop > 2.5)).astype(np.float32)
+    env.state.crashed_ever |= (wall_hit > 0.5) | (roof_hit > 0.5)
+
+    finished = (dist <= env.config.goal_radius) & (~fell_mask) & (~belly_fail)
+    env.state.wp_idx = np.where(finished, 1, env.state.wp_idx)
+    env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
+
+    total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
+    accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished)
+    idle_stall = (speed < 2.5) & (~finished)
+    is_stuck = thrust_stuck | idle_stall
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
+    esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
+
+    r_prog = wt["w_progress"] * delta_dist
+    r_vert = wt["w_vert"] * delta_vert
+    need_up = ((dy > 1.2) & (roof_hit < 0.5)).astype(np.float32)
+    r_lift = (0.14 * lift_thr_min * np.maximum(0.0, up_y) + 0.10 * np.clip(vel[:, 1], 0.0, 18.0)) * need_up
+    r_vert_park = -2.0 * (vert_blocked & (speed < 3.0)).astype(np.float32)
+    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
+    r_look = wt["w_look"] * _heading_vel_align_xz(quat, vel)
+    r_wall = -wt["w_wall_hit"] * wall_hit
+    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 4.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
+    r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
+    r_stuck = -wt["w_stuck"] * thrust_stuck.astype(np.float32) * esc - 0.60 * idle_stall.astype(np.float32) * esc
+    thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
+    r_fuel = -wt["w_fuel"] * thr_mean_sq
+
+    elapsed_s = np.maximum(env.state.sim_time, 0.5)
+    eff_speed = env.state.prev_h_cap / elapsed_s
+    speed_bonus = 180.0 * np.clip(eff_speed / 16.0, 0.0, 1.6).astype(np.float32)
+    r_succ = (wt["w_success"] + speed_bonus) * finished.astype(np.float32) + 40.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+    r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
+    r_time = np.full_like(dist, -wt["w_time"])
+    r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
+
+    rew = r_prog + r_vert + r_lift + r_vert_park + r_speed + r_look + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
+    terms = {
+        "progress": r_prog, "vert": r_vert, "lift": r_lift, "vert_park": r_vert_park,
+        "speed": r_speed, "look_xz": r_look, "fuel_pen": r_fuel, "wall_pen": r_wall,
+        "crash_pen": r_crash, "scrape_pen": r_scrape, "flip_pen": r_flip, "stuck_pen": r_stuck,
+        "success": r_succ, "fall": r_fall, "time": r_time, "ctrl": r_ctrl,
+    }
+    fail = belly_fail
+    return rew, terms, finished, fail
+
+
+# ---------------------------------------------------------------------------
+# Level 15: Ultimate Procedural Omni-Arena (ALL Obstacles, Thousands of Maps)
+# ---------------------------------------------------------------------------
+_OMNI_HALF: float = 38.0
+
+
+def _sample_omni_proc_boxes(
+    rng: np.random.Generator, difficulty: float = 0.0
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], int]]:
+    """22 procedural obstacle boxes combining ALL obstacle types:
+    - Boxes 5..10 (6): Multi-tier stacked overhanging platforms (vertical nav UP & DOWN)
+    - Boxes 11..14 (4): Wall-with-random-hole divider (pure vision hole threading)
+    - Boxes 15..18 (4): Tall vertical suction walls
+    - Boxes 19..21 (3): Overhead suction ceiling bridges
+    - Boxes 22..26 (5): Narrow slalom pillars / obstacles
+    """
+    d = float(np.clip(difficulty, 0.0, 1.0))
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float], int]] = []
+
+    # 1. Six multi-tier stacked floating platforms (y = 3.2m, 6.5m, 9.8m)
+    tier_ys = (3.2, 3.6, 6.5, 6.8, 9.6, 10.0)
+    for k, ty in enumerate(tier_ys):
+        hx = float(rng.uniform(4.8, 7.2))
+        hz = float(rng.uniform(4.8, 7.2))
+        cx = float(rng.uniform(-26.0, 26.0))
+        cz = float(rng.uniform(-26.0, 26.0))
+        if abs(cz) < 6.0 and abs(cx) < 12.0:
+            cz = 14.0 if k % 2 == 0 else -14.0
+        boxes.append(((cx, ty - 0.5, cz), (hx, 0.5, hz), 1))
+
+    # 2. Wall-with-random-hole divider across central corridor (z = random in [-4, +4], 4 segments)
+    wz = float(rng.uniform(-4.0, 4.0))
+    hx_hole = float(rng.uniform(-7.0, 7.0))
+    hy_hole = float(rng.uniform(2.2, 5.8))
+    hw = 6.0 - 1.6 * d
+    hh = 4.2 - 1.2 * d
+    for center, half in _hole_boxes_for_wall(wz, hx_hole, hy_hole, hw, hh):
+        boxes.append((center, half, 1))
+
+    # 3. Four tall vertical suction walls
+    for k in range(4):
+        orient_x = (k % 2 == 0)
+        span = float(rng.uniform(5.5, 8.5))
+        h = float(rng.uniform(3.8, 4.8))
+        hx, hz = (span, 0.55) if orient_x else (0.55, span)
+        wx = float(rng.uniform(-26.0, 26.0))
+        wz_w = float(rng.uniform(-26.0, 26.0))
+        if abs(wz_w - wz) < 5.0:
+            wz_w = wz + (14.0 if k % 2 == 0 else -14.0)
+        boxes.append(((wx, h, wz_w), (hx, h, hz), 1))
+
+    # 4. Three overhead ceiling bridges (suction ceilings + under-passes)
+    for k in range(3):
+        bx = float(rng.uniform(-22.0, 22.0))
+        bz = float(rng.uniform(-22.0, 22.0))
+        by = float(rng.uniform(5.2, 7.6))
+        boxes.append(((bx, by, bz), (float(rng.uniform(5.5, 8.0)), 0.45, float(rng.uniform(4.0, 6.5))), 1))
+
+    # 5. Five random slalom pillars
+    for _ in range(5):
+        px = float(rng.uniform(-28.0, 28.0))
+        pz = float(rng.uniform(-28.0, 28.0))
+        ph = float(rng.uniform(2.5, 5.0))
+        boxes.append(((px, ph, pz), (float(rng.uniform(0.8, 1.8)), ph, float(rng.uniform(0.8, 1.8))), 1))
+
+    return boxes
+
+
+def randomize_omni_proc(
+    world: WorldGeometry,
+    sim_geom: dict[str, np.ndarray] | None,
+    rng: np.random.Generator,
+    difficulty: float = 0.0,
+) -> None:
+    boxes = _sample_omni_proc_boxes(rng, difficulty)
+    for k, (center, half, flags) in enumerate(boxes):
+        b_idx = 5 + k
+        if b_idx < len(world._boxes):
+            world._boxes[b_idx] = (center, half, (0.0, 0.0, 0.0), flags)
+            if sim_geom is not None and b_idx < sim_geom["box_center"].shape[0]:
+                sim_geom["box_center"][b_idx] = np.array(center, dtype=np.float32)
+                sim_geom["box_half"][b_idx] = np.array(half, dtype=np.float32)
+
+
+def assign_omni_proc_exercises(world: WorldGeometry, sim: RocketCarSim, state: LevelState, idxs: np.ndarray, rng: np.random.Generator) -> None:
+    """Balanced 4-skill 1-step exercises inside the unified omni-arena:
+    25% UP vertical nav, 25% DOWN vertical nav, 25% THROUGH random wall hole, 25% SUCTION wall/ceiling!
+    """
+    decks: list[tuple[float, float, float, float, float]] = []
+    for idx in range(5, min(11, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        decks.append((float(c[0]), float(c[1] + h[1]), float(c[2]), float(h[0]), float(h[2])))
+    # Recover random wall-hole center from boxes 11..14 (b_bot=13, b_top=14)
+    hole_x, hole_y, hole_z = 0.0, 3.5, 0.0
+    if len(world._boxes) > 14:
+        bc_b, bh_b, _, _ = world._boxes[13]
+        bc_t, bh_t, _, _ = world._boxes[14]
+        hole_x = float(bc_b[0])
+        hole_z = float(bc_b[2])
+        hole_y = 0.5 * ((float(bc_b[1]) + float(bh_b[1])) + (float(bc_t[1]) - float(bh_t[1])))
+    # Suction spots from walls (15..18) & ceiling bridges (19..21)
+    suc_anchors: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
+    for idx in range(19, min(22, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
+        suc_anchors.append(((cx, 0.72, cz - 7.5), (cx, cy - float(h[1]) - 0.55, cz), 0.0))
+    for idx in range(15, min(19, len(world._boxes))):
+        c, h, _, _ = world._boxes[idx]
+        wx, wy, wz = float(c[0]), float(c[1]), float(c[2])
+        if h[0] > h[2]:
+            fz = wz - float(h[2]) - 0.65
+            suc_anchors.append(((wx, 0.72, fz - 7.5), (wx, wy + 0.5, fz), 0.0))
+        else:
+            fx = wx - float(h[0]) - 0.65
+            suc_anchors.append(((fx - 7.5, 0.72, wz), (fx, wy + 0.5, wz), 0.5 * math.pi))
+
+    for ci in idxs:
+        ci_i = int(ci)
+        mode = int(rng.integers(0, 4))
+        is_suc = False
+        if mode == 0 and decks:
+            # UP vertical nav onto high stacked platform
+            td = decks[int(rng.integers(0, len(decks)))]
+            tx = td[0] + float(rng.uniform(-td[3] * 0.5, td[3] * 0.5))
+            tz = td[2] + float(rng.uniform(-td[4] * 0.5, td[4] * 0.5))
+            ty = td[1] + 0.85
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad = float(rng.uniform(9.0, 17.0))
+            sx = float(np.clip(td[0] + math.cos(ang) * rad, -30.0, 30.0))
+            sz = float(np.clip(td[2] + math.sin(ang) * rad, -30.0, 30.0))
+            sy = 0.72
+            yaw = math.atan2(tx - sx, tz - sz) + float(rng.uniform(-0.6, 0.6))
+        elif mode == 1 and decks:
+            # DOWN vertical nav off high deck to lower floor/under-overhang
+            hi = [d for d in decks if d[1] >= 5.5] or decks
+            sd = hi[int(rng.integers(0, len(hi)))]
+            sx = sd[0] + float(rng.uniform(-sd[3] * 0.5, sd[3] * 0.5))
+            sz = sd[2] + float(rng.uniform(-sd[4] * 0.5, sd[4] * 0.5))
+            sy = sd[1] + 0.72
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad = float(rng.uniform(9.0, 18.0))
+            tx = float(np.clip(sd[0] + math.cos(ang) * rad, -30.0, 30.0))
+            tz = float(np.clip(sd[2] + math.sin(ang) * rad, -30.0, 30.0))
+            ty = 0.85
+            yaw = math.atan2(tx - sx, tz - sz) + float(rng.uniform(-0.6, 0.6))
+        elif mode == 2:
+            # THROUGH random wall-hole vision sprint
+            sx = float(rng.uniform(-8.0, 8.0))
+            sy = 0.72
+            sz = hole_z - float(rng.uniform(11.0, 15.0))
+            tx = hole_x + float(rng.uniform(-2.0, 2.0))
+            ty = max(1.0, hole_y - 0.5)
+            tz = hole_z + float(rng.uniform(7.0, 11.0))
+            yaw = float(rng.uniform(-0.25, 0.25))
+        else:
+            # SUCTION onto random vertical wall or overhead bridge ceiling
+            is_suc = True
+            sp, tp, yaw = suc_anchors[int(rng.integers(0, len(suc_anchors)))] if suc_anchors else ((0.0, 0.72, 0.0), (0.0, 5.0, 8.0), 0.0)
+            sx = float(np.clip(sp[0] + float(rng.uniform(-1.5, 1.5)), -30.0, 30.0))
+            sy = sp[1]
+            sz = float(np.clip(sp[2] + float(rng.uniform(-1.5, 1.5)), -30.0, 30.0))
+            tx, ty, tz = tp[0], tp[1], tp[2]
+        sim.pos[ci_i, :] = np.array([sx, sy, sz], dtype=np.float32)
+        sim.quat[ci_i, :] = np.array([math.cos(0.5 * yaw), 0.0, math.sin(0.5 * yaw), 0.0], dtype=np.float32)
+        pt = np.array([tx, ty, tz], dtype=np.float32)
+        sim.car_goals[ci_i, :] = pt
+        state.side_at_gate[ci_i] = is_suc
+        d0 = float(np.linalg.norm(sim.pos[ci_i] - pt))
+        state.prev_dist[ci_i] = d0
+        state.prev_vert_err[ci_i] = abs(ty - sy)
+        state.prev_h_cap[ci_i] = max(10.0, d0)
+
+
+def _build_level15(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
+    """Ultimate Procedural Omni-Arena containing ALL obstacle types (thousands of random versions)."""
+    w = WorldGeometry()
+    w.add_box(center=(0.0, -0.5, 0.0), half_extents=(_OMNI_HALF, 0.5, _OMNI_HALF), flags=0)
+    w.add_box(center=(-(_OMNI_HALF + 0.5), 6.0, 0.0), half_extents=(0.5, 6.0, _OMNI_HALF + 1.0), flags=1)
+    w.add_box(center=((_OMNI_HALF + 0.5), 6.0, 0.0), half_extents=(0.5, 6.0, _OMNI_HALF + 1.0), flags=1)
+    w.add_box(center=(0.0, 6.0, -(_OMNI_HALF + 0.5)), half_extents=(_OMNI_HALF + 1.0, 6.0, 0.5), flags=1)
+    w.add_box(center=(0.0, 6.0, (_OMNI_HALF + 0.5)), half_extents=(_OMNI_HALF + 1.0, 6.0, 0.5), flags=1)
+    rng = np.random.default_rng(15151)
+    for center, half, flags in _sample_omni_proc_boxes(rng, difficulty):
+        w.add_box(center=center, half_extents=half, flags=flags)
+    # Curved cylindrical arc transition ramp
+    w.add_arc(center=(-20.0, 7.85, 18.0), radius=7.5, width=9.0, thickness=0.7, theta_min=0.40 * math.pi, theta_max=1.0 * math.pi, flags=0)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, -12.0), spawn_pos_noise=1.5, spawn_yaw_noise=0.5, goal_pos=(0.0, 6.5, 12.0), goal_radius=3.5, max_episode_steps=180)
+    return w, cfg
+
+
+def _rew_level15(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions):
+    # Reuses the unified omni reward (vertical delta + suction + speed + 2D XZ look + fuel + crash + anti-idle)
+    return _rew_level12(env, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell_mask, actions)
+
+
 _STD_BOUNDS = {
     "w_progress": WeightBound(0.2, 5.0, 1.0, "Delta-distance progress weight"),
     "w_success": WeightBound(5.0, 50.0, 20.0, "Terminal success bonus"),
@@ -2086,5 +2677,68 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         },
         build_world=_build_level12,
         compute_reward_and_success=_rew_level12,
+    ),
+    "level13_suction_lab": LevelSpec(
+        name="level13_suction_lab",
+        objective_text="Procedural suction arena: climb curved ramps, stick upside-down to random overhead ceilings and sideways to vertical walls using underbody suction.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 2.5, "Delta-distance progress to ceiling/wall suction target"),
+            "w_vert": WeightBound(0.5, 8.0, 3.0, "Vertical climb delta toward ceiling/wall target"),
+            "w_suction": WeightBound(0.5, 8.0, 3.5, "Strong reward for engaging suction on walls & ceilings"),
+            "w_speed": WeightBound(0.0, 1.0, 0.25, "Approach-speed reward"),
+            "w_look": WeightBound(0.0, 0.5, 0.10, "2D XZ look-where-you-move alignment"),
+            "w_fuel": WeightBound(0.0, 0.5, 0.08, "Thruster fuel-efficiency penalty"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Finish bonus for reaching wall/ceiling target with suction engaged"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.20, 0.08, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
+        },
+        build_world=_build_level13,
+        compute_reward_and_success=_rew_level13,
+    ),
+    "level14_vertical_nav": LevelSpec(
+        name="level14_vertical_nav",
+        objective_text="Procedural multi-tier vertical navigation: use vision to route around overhangs, fly ON TOP of high stacked platforms, and dive BELOW platforms fast.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 2.5, "Delta-distance progress to 3D platform target"),
+            "w_vert": WeightBound(1.0, 10.0, 4.5, "Strong potential-based vertical delta reward (UP & DOWN)"),
+            "w_speed": WeightBound(0.0, 1.0, 0.35, "Approach-speed reward toward target"),
+            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ look-where-you-move alignment"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong wall/overhang collision penalty"),
+            "w_crash": WeightBound(0.0, 25.0, 10.0, "Strong impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.35, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 10.0, 1.5, "Escalating anti-sitting-still / stuck penalty"),
+            "w_fuel": WeightBound(0.0, 0.5, 0.10, "Thruster fuel-efficiency penalty"),
+            "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Finish bonus (+ distance-normalized speed bonus)"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.25, 0.09, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
+        },
+        build_world=_build_level14,
+        compute_reward_and_success=_rew_level14,
+    ),
+    "level15_omni_proc": LevelSpec(
+        name="level15_omni_proc",
+        objective_text="Ultimate procedural omni-arena combining ALL obstacle types (stacked overhangs, wall holes, suction walls/ceilings, curved ramp, slalom pillars) across thousands of random maps.",
+        weight_bounds={
+            "w_progress": WeightBound(0.5, 5.0, 2.8, "Delta-distance progress to active 3D target"),
+            "w_vert": WeightBound(1.0, 10.0, 4.0, "Strong vertical delta reward (UP & DOWN)"),
+            "w_speed": WeightBound(0.0, 1.0, 0.45, "Strong approach-speed reward"),
+            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ look-where-you-move alignment"),
+            "w_suction": WeightBound(0.5, 8.0, 3.0, "Suction engagement reward on wall/ceiling exercises"),
+            "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong obstacle collision penalty"),
+            "w_crash": WeightBound(0.0, 25.0, 10.0, "Strong impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.35, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 10.0, 1.5, "Escalating anti-sitting-still / stuck penalty"),
+            "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
+            "w_success": WeightBound(50.0, 400.0, 250.0, "Finish bonus (+ distance-normalized speed bonus)"),
+            "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
+            "w_time": WeightBound(0.0, 0.25, 0.10, "Per-step time cost"),
+            "w_ctrl": WeightBound(0.0, 0.05, 0.001, "Action magnitude cost"),
+        },
+        build_world=_build_level15,
+        compute_reward_and_success=_rew_level15,
     ),
 }

@@ -575,9 +575,9 @@ class SimultaneousMixedEnv:
         return self._obs.copy()
 
     def randomize_procedural(self) -> np.ndarray:
-        """Randomize any procedural sub-environments (level11/level12) in-place."""
+        """Randomize any procedural sub-environments (level11..level15) in-place."""
         for e, (s, end) in zip(self.envs, self.slices):
-            if e.level_name in ("level11_vision_holes", "level12_proc_arena"):
+            if e.level_name in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
                 o = e.randomize_layout()
                 if o is not None:
                     self._obs[s:end] = o
@@ -663,7 +663,7 @@ def train_ppo(
             recovery_spawns=(cfg.level == "level10_gauntlet") if recovery_spawns is None else bool(recovery_spawns),
         )
     # Auto-enable CoordConv + heavy vision weighting for procedural/mixed vision runs when training fresh
-    if (cfg.level in ("level11_vision_holes", "level12_proc_arena") or bool(mixed_list)) and resume_from is None and not cfg.coord_conv:
+    if (cfg.level in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc") or bool(mixed_list)) and resume_from is None and not cfg.coord_conv:
         cfg.coord_conv = True
         cfg.vision_dim = 32
         cfg.peri_dim = 24
@@ -749,7 +749,7 @@ def train_ppo(
             pos_s = sim_s.pos[:sn]
             up_s = 1.0 - 2.0 * (sim_s.quat[:sn, 1] ** 2 + sim_s.quat[:sn, 3] ** 2)
             all_up = 1.0 - 2.0 * (sim_s.quat[:, 1] ** 2 + sim_s.quat[:, 3] ** 2)
-            cur_world = _serialize_world(sim_s) if (mixed_env is not None or view_env.level_name in ("level11_vision_holes", "level12_proc_arena")) else _live_world
+            cur_world = _serialize_world(sim_s) if (mixed_env is not None or view_env.level_name in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc")) else _live_world
             cur_wps = _live_wps
             if view_env.level_name == "level12_proc_arena" and view_env.proc_waypoints is not None:
                 cur_wps = [{"idx": i, "pos": wp.tolist(), "kind": "island", "radius": 3.5, "module": f"wp{i}"} for i, wp in enumerate(view_env.proc_waypoints)]
@@ -815,7 +815,7 @@ def train_ppo(
         # Domain-randomize procedural worlds every 3 updates (works in both simultaneous mixed & single-level runs!)
         if mixed_env is not None and upd > 1 and (upd - 1) % 3 == 0:
             obs = mixed_env.randomize_procedural()
-        elif mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena") and upd > 1 and (upd - 1) % 3 == 0:
+        elif mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc") and upd > 1 and (upd - 1) % 3 == 0:
             new_obs = env.randomize_layout()
             if new_obs is not None:
                 obs = new_obs

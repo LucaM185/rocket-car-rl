@@ -391,6 +391,17 @@ async def run_server(
                 init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
                 state["last_init_pkt"] = init_pkt
                 broadcast_threadsafe(init_pkt)
+            elif state["level"] in ("level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
+                from .levels import randomize_omni_proc, randomize_suction_lab, randomize_vertical_nav
+                if state["level"] == "level13_suction_lab":
+                    randomize_suction_lab(sim.world, sim._geom, rng, 0.0)
+                elif state["level"] == "level14_vertical_nav":
+                    randomize_vertical_nav(sim.world, sim._geom, rng, 0.0)
+                else:
+                    randomize_omni_proc(sim.world, sim._geom, rng, 0.0)
+                init_pkt = _make_init_packet(sim, state["active_mode"], state["level"], sim.num_cars, state["bounds"])
+                state["last_init_pkt"] = init_pkt
+                broadcast_threadsafe(init_pkt)
             elif state["level"] == "level12_proc_arena":
                 from .levels import _get_proc_arena_islands, randomize_proc_arena, sample_proc_arena_target
                 randomize_proc_arena(sim.world, sim._geom, rng, 0.0)
@@ -817,6 +828,20 @@ async def run_server(
                         if lvl == "level11_vision_holes":
                             from .levels import randomize_vision_holes
                             randomize_vision_holes(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
+                            init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
+                            state["last_init_pkt"] = init_pkt
+                            broadcast_threadsafe(init_pkt)
+                            continue
+                        if lvl in ("level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
+                            from .levels import randomize_omni_proc, randomize_suction_lab, randomize_vertical_nav
+                            if lvl == "level13_suction_lab":
+                                randomize_suction_lab(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            elif lvl == "level14_vertical_nav":
+                                randomize_vertical_nav(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            else:
+                                randomize_omni_proc(state["sim"].world, state["sim"]._geom, rng, 0.0)
+                            state["manual_pole_active"] = False
                             state["sim"].reset(seed=int(rng.integers(0, 1_000_000)))
                             init_pkt = _make_init_packet(state["sim"], state["active_mode"], lvl, state["sim"].num_cars, state["bounds"])
                             state["last_init_pkt"] = init_pkt
