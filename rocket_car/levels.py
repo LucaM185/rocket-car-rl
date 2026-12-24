@@ -1902,10 +1902,13 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Suction reward on suction exercises (encourages sticking to bridge ceilings & vertical walls)
     near_suc = (is_suc_ex & (dist < 8.0)).astype(np.float32)
     r_suction = wt.get("w_suction", 1.8) * suc * near_suc
-    # Strong penalty for parking directly above/below target with wrong altitude!
-    r_vert_park = -1.5 * (vert_blocked & (speed < 2.5)).astype(np.float32)
+    # Strong penalty for circling/parking directly above/below target without changing altitude!
+    no_vert_climb = ((dy > 1.4) & (vel[:, 1] < 1.2)) | ((dy < -1.4) & (vel[:, 1] > -1.2))
+    r_vert_park = -1.5 * (vert_blocked & no_vert_climb).astype(np.float32)
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
-    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc
+    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc * (~vert_blocked).astype(np.float32)
+    ang_mag = np.linalg.norm(env.sim.angvel, axis=1).astype(np.float32)
+    r_spin = -wt.get("w_spin", 0.22) * (np.maximum(0.0, ang_mag - 1.2) ** 2) * non_suc
     r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
     r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash) * non_suc
     r_scrape = -wt["w_scrape"] * any_hull * non_suc - 4.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
@@ -1929,7 +1932,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_look + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_look + r_spin + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
@@ -1938,6 +1941,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         "vert_park": r_vert_park,
         "speed": r_speed,
         "look_xz": r_look,
+        "spin_pen": r_spin,
         "fuel_pen": r_fuel,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
@@ -2292,9 +2296,12 @@ def _rew_level14(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_vert = wt["w_vert"] * delta_vert
     need_up = ((dy > 1.2) & (roof_hit < 0.5)).astype(np.float32)
     r_lift = (0.14 * lift_thr_min * np.maximum(0.0, up_y) + 0.10 * np.clip(vel[:, 1], 0.0, 18.0)) * need_up
-    r_vert_park = -2.0 * (vert_blocked & (speed < 3.0)).astype(np.float32)
+    no_vert_climb = ((dy > 1.5) & (vel[:, 1] < 1.2)) | ((dy < -1.5) & (vel[:, 1] > -1.2))
+    r_vert_park = -2.0 * (vert_blocked & no_vert_climb).astype(np.float32)
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
-    r_look = wt["w_look"] * _heading_vel_align_xz(quat, vel)
+    r_look = wt["w_look"] * _heading_vel_align_xz(quat, vel) * (~vert_blocked).astype(np.float32)
+    ang_mag = np.linalg.norm(env.sim.angvel, axis=1).astype(np.float32)
+    r_spin = -wt.get("w_spin", 0.22) * (np.maximum(0.0, ang_mag - 1.2) ** 2)
     r_wall = -wt["w_wall_hit"] * wall_hit
     r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
     r_scrape = -wt["w_scrape"] * any_hull - 4.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
@@ -2311,10 +2318,10 @@ def _rew_level14(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_lift + r_vert_park + r_speed + r_look + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_vert_park + r_speed + r_look + r_spin + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog, "vert": r_vert, "lift": r_lift, "vert_park": r_vert_park,
-        "speed": r_speed, "look_xz": r_look, "fuel_pen": r_fuel, "wall_pen": r_wall,
+        "speed": r_speed, "look_xz": r_look, "spin_pen": r_spin, "fuel_pen": r_fuel, "wall_pen": r_wall,
         "crash_pen": r_crash, "scrape_pen": r_scrape, "flip_pen": r_flip, "stuck_pen": r_stuck,
         "success": r_succ, "fall": r_fall, "time": r_time, "ctrl": r_ctrl,
     }
