@@ -102,6 +102,8 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     redBeaconMat
   );
 
+  let totalPointLights = 0;
+
   const addBoxEdgesAndFixtures = (
     parent: THREE.Group,
     box: WorldBox,
@@ -207,9 +209,10 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
             );
             parent.add(pool);
 
-            // Real low-angle point light near corners for subtle clearcoat accents without tripping white bloom
-            if (sx === 1 || sz === -1) {
-              const pLight = new THREE.PointLight(0xeef4ff, isCeilingSlab ? 18 : 20, 26, 1.65);
+            // Real low-angle point light near corners (capped at 4 total per world so 27-box procedural arenas stay 60fps!)
+            if ((sx === 1 || sz === -1) && totalPointLights < 4) {
+              totalPointLights += 1;
+              const pLight = new THREE.PointLight(0xeef4ff, isCeilingSlab ? 18 : 20, 36, 1.5);
               pLight.position.set(
                 sx * (hx - 1.4),
                 yFace + faceSign * 1.1,

@@ -89,6 +89,9 @@ export class ManualFlightClient {
   private pendingReset = false;
   private pendingCeiling = false;
   private latestSnapshot: ManualFlightSnapshot | null = null;
+  private prevSnapshot: ManualFlightSnapshot | null = null;
+  private lastSnapMs = 0;
+  private snapIntervalMs = 33.33;
   private sendTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private wantConnected = false;
@@ -311,6 +314,15 @@ export class ManualFlightClient {
             } else {
               cars.push(car0);
             }
+            const nowMs = performance.now();
+            if (this.latestSnapshot && this.lastSnapMs > 0) {
+              const dtMs = nowMs - this.lastSnapMs;
+              if (dtMs > 8 && dtMs < 200) {
+                this.snapIntervalMs = this.snapIntervalMs * 0.8 + dtMs * 0.2;
+              }
+              this.prevSnapshot = this.latestSnapshot;
+            }
+            this.lastSnapMs = nowMs;
             this.latestSnapshot = {
               car: car0,
               cars,
@@ -470,6 +482,71 @@ export class ManualFlightClient {
 
   public getSnapshot(): ManualFlightSnapshot | null {
     return this.latestSnapshot;
+  }
+
+  /** Smoothly interpolate 30Hz WebSocket snapshots to 60/120Hz display refresh without extra allocations. */
+  public sampleInterpolatedCars(out: CarState[], count: number, nowMs: number): ManualFlightSnapshot | null {
+    const cur = this.latestSnapshot;
+    if (!cur) return null;
+    const prev = this.prevSnapshot;
+    const alpha =
+      prev && prev.cars.length === cur.cars.length
+        ? Math.max(0, Math.min(1, (nowMs - this.lastSnapMs) / Math.max(16, this.snapIntervalMs)))
+        : 1;
+
+    for (let i = 0; i < count; i++) {
+      const c1 = cur.cars[i] ?? cur.car;
+      const dst = out[i];
+      if (!dst) continue;
+      const c0 = prev && prev.cars.length > i ? prev.cars[i] : null;
+      if (c0 && alpha < 0.999) {
+        const dx = c1.pos[0] - c0.pos[0];
+        const dy = c1.pos[1] - c0.pos[1];
+        const dz = c1.pos[2] - c0.pos[2];
+        // Skip interpolation on teleport/respawn jumps (> 6m in one 33ms tick)
+        if (dx * dx + dy * dy + dz * dz < 36.0) {
+          dst.pos[0] = c0.pos[0] + dx * alpha;
+          dst.pos[1] = c0.pos[1] + dy * alpha;
+          dst.pos[2] = c0.pos[2] + dz * alpha;
+          // Shortest-arc nlerp for quaternion [w, x, y, z]
+          let q0w = c0.quat[0], q0x = c0.quat[1], q0y = c0.quat[2], q0z = c0.quat[3];
+          let q1w = c1.quat[0], q1x = c1.quat[1], q1y = c1.quat[2], q1z = c1.quat[3];
+          if (q0w * q1w + q0x * q1x + q0y * q1y + q0z * q1z < 0) {
+            q1w = -q1w; q1x = -q1x; q1y = -q1y; q1z = -q1z;
+          }
+          let rw = q0w + (q1w - q0w) * alpha;
+          let rx = q0x + (q1x - q0x) * alpha;
+          let ry = q0y + (q1y - q0y) * alpha;
+          let rz = q0z + (q1z - q0z) * alpha;
+          const invLen = 1 / (Math.hypot(rw, rx, ry, rz) || 1);
+          dst.quat[0] = rw * invLen;
+          dst.quat[1] = rx * invLen;
+          dst.quat[2] = ry * invLen;
+          dst.quat[3] = rz * invLen;
+        } else {
+          dst.pos[0] = c1.pos[0]; dst.pos[1] = c1.pos[1]; dst.pos[2] = c1.pos[2];
+          dst.quat[0] = c1.quat[0]; dst.quat[1] = c1.quat[1]; dst.quat[2] = c1.quat[2]; dst.quat[3] = c1.quat[3];
+        }
+      } else {
+        dst.pos[0] = c1.pos[0]; dst.pos[1] = c1.pos[1]; dst.pos[2] = c1.pos[2];
+        dst.quat[0] = c1.quat[0]; dst.quat[1] = c1.quat[1]; dst.quat[2] = c1.quat[2]; dst.quat[3] = c1.quat[3];
+      }
+      dst.wheelSpin[0] = c1.wheelSpin[0]; dst.wheelSpin[1] = c1.wheelSpin[1]; dst.wheelSpin[2] = c1.wheelSpin[2]; dst.wheelSpin[3] = c1.wheelSpin[3];
+      dst.wheelSteer[0] = c1.wheelSteer[0]; dst.wheelSteer[1] = c1.wheelSteer[1];
+      dst.thrusters[0] = c1.thrusters[0]; dst.thrusters[1] = c1.thrusters[1]; dst.thrusters[2] = c1.thrusters[2];
+      dst.thrusters[3] = c1.thrusters[3]; dst.thrusters[4] = c1.thrusters[4]; dst.thrusters[5] = c1.thrusters[5];
+      dst.suctionStrength = c1.suctionStrength;
+      dst.suctionNormal[0] = c1.suctionNormal[0]; dst.suctionNormal[1] = c1.suctionNormal[1]; dst.suctionNormal[2] = c1.suctionNormal[2];
+      dst.flags = c1.flags;
+      dst.alive = c1.alive;
+      dst.success = c1.success;
+      dst.wheelContact[0] = c1.wheelContact[0]; dst.wheelContact[1] = c1.wheelContact[1];
+      dst.wheelContact[2] = c1.wheelContact[2]; dst.wheelContact[3] = c1.wheelContact[3];
+      dst.speed = c1.speed;
+      dst.reward = c1.reward;
+      dst.vel[0] = c1.vel[0]; dst.vel[1] = c1.vel[1]; dst.vel[2] = c1.vel[2];
+    }
+    return cur;
   }
 
   public dispose(): void {

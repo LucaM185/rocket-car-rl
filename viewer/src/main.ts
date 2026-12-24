@@ -899,14 +899,12 @@ class RocketCarViewer {
     let dbgFrame = undefined;
 
     if (this.manualFlightMode) {
-      const snap = this.manualFlight.getSnapshot();
-      if (snap) {
-        const liveMax = snap.cars.length > 0 ? snap.cars.length : 1;
+      const peek = this.manualFlight.getSnapshot();
+      if (peek) {
+        const liveMax = peek.cars.length > 0 ? peek.cars.length : 1;
         const limit = this.carCountMode === "1" ? 1 : this.carCountMode === "50" ? Math.min(50, liveMax) : liveMax;
-        count = limit;
-        for (let i = 0; i < count; i++) {
-          this.carStates[i] = snap.cars[i] ?? snap.car;
-        }
+        count = Math.min(limit, this.carStates.length);
+        const snap = this.manualFlight.sampleInterpolatedCars(this.carStates, count, performance.now()) ?? peek;
         dbgFrame = snap.debug;
         if (snap.goal) {
           this.liveGoal = snap.goal;
