@@ -1910,6 +1910,12 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     ang_mag = np.linalg.norm(env.sim.angvel, axis=1).astype(np.float32)
     r_spin = -wt.get("w_spin", 0.22) * (np.maximum(0.0, ang_mag - 1.2) ** 2) * non_suc
     r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
+    # Extra penalty for wedging/leaning slowly against a blocking wall + lift shaping to hop over it
+    wall_wedged = ((wall_hit > 0.5) & (speed < 4.5) & (~finished) & (~is_suc_ex)).astype(np.float32)
+    fovea_center_min = np.min(env.sim.lidar[:, 96:160], axis=1).astype(np.float32)
+    front_blocked = ((fovea_center_min < 0.06) & (dist > 5.0) & (~finished) & (~is_suc_ex)).astype(np.float32)
+    r_wall = r_wall - 2.5 * wall_wedged * esc
+    r_lift = r_lift + 0.12 * np.clip(vel[:, 1], 0.0, 12.0).astype(np.float32) * np.maximum(wall_wedged, front_blocked) * np.maximum(0.0, up_y)
     r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash) * non_suc
     r_scrape = -wt["w_scrape"] * any_hull * non_suc - 4.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5 * non_suc
