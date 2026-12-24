@@ -1284,16 +1284,17 @@ def _rew_level10(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     dir_goal = diff / (dist[:, None] + 1e-4)
     approach_spd = np.clip(np.sum(vel * dir_goal, axis=1), 0.0, 35.0).astype(np.float32)
     r_speed = wt.get("w_speed", 0.12) * approach_spd * (1.0 - wall_hit) * non_stunt
-    # Physics-based stuck detector: high commanded thrust/throttle vs near-zero speed & acceleration
+    # Physics-based stuck detector + VERY strong anti-sitting-still penalty (so staying still is NEVER a safe reward hack!)
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished) & (~is_stunt_surface)
-    idle_stall = (speed < 1.5) & (~finished) & (~is_stunt_surface)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished) & (~is_stunt_surface)
+    idle_stall = (speed < 2.5) & (~finished) & (~is_stunt_surface)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
+    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
     r_stall = (
-        -wt.get("w_stuck", 1.8) * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
-        - 0.20 * idle_stall.astype(np.float32)
+        -wt.get("w_stuck", 2.5) * thrust_stuck.astype(np.float32) * esc
+        - 1.2 * idle_stall.astype(np.float32) * esc
     )
     # Balanced lift discovery when the next waypoint is above (jump_gap, wall_hole, curved_ramp, finish island)
     need_lift = (goals[:, 1] > pos[:, 1] + 0.8).astype(np.float32)
@@ -1503,13 +1504,14 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Fixed objective: pass all 6 random walls and reach the end zone (z >= 138m)
     finished = (pos[:, 2] >= 138.0) & (~fell_mask) & (~belly_fail)
 
-    # Physics-based stuck detector: high thruster/throttle effort vs near-zero speed & acceleration
+    # Physics-based stuck detector + VERY strong anti-sitting-still penalty (prevents reward-hacking crash avoidance by stopping!)
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished)
-    idle_stall = (speed < 1.5) & (~finished)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished)
+    idle_stall = (speed < 2.5) & (~finished)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
+    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
 
     r_prog = wt["w_progress"] * delta_prog
     r_speed = wt.get("w_speed", 0.25) * approach_spd * (1.0 - wall_hit)
@@ -1517,12 +1519,12 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     gate_spd_bonus = 15.0 * np.clip(vel[:, 2] / 18.0, 0.0, 1.0).astype(np.float32)
     r_gate = (wt["w_gate"] + gate_spd_bonus) * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
-    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.5 * hard_crash)
-    r_scrape = -wt["w_scrape"] * any_hull - 2.5 * roof_hit - 14.0 * belly_fail.astype(np.float32)
+    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 4.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
     r_stuck = (
-        -wt.get("w_stuck", 1.8) * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
-        - 0.20 * idle_stall.astype(np.float32)
+        -wt.get("w_stuck", 2.5) * thrust_stuck.astype(np.float32) * esc
+        - 1.2 * idle_stall.astype(np.float32) * esc
     )
     time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
     r_succ = (
@@ -1859,10 +1861,11 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
 
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.2) & (accel_mag < 3.5) & (~finished) & (~is_suc_ex)
-    idle_stall = (speed < 1.5) & (~finished) & (~is_suc_ex)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished) & (~is_suc_ex)
+    idle_stall = (speed < 2.5) & (~finished) & (~is_suc_ex)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 60), 0)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 90), 0)
+    esc = 1.0 + 0.12 * env.state.stuck_steps.astype(np.float32)
 
     r_prog = wt["w_progress"] * delta_dist
     r_vert = wt.get("w_vert", 3.5) * delta_vert
@@ -1873,16 +1876,16 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     near_suc = (is_suc_ex & (dist < 8.0)).astype(np.float32)
     r_suction = wt.get("w_suction", 1.8) * suc * near_suc
     # Strong penalty for parking directly above/below target with wrong altitude!
-    r_vert_park = -1.2 * (vert_blocked & (speed < 2.5)).astype(np.float32)
+    r_vert_park = -1.5 * (vert_blocked & (speed < 2.5)).astype(np.float32)
     r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
     r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc
     r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
-    r_crash = -wt["w_crash"] * (0.25 * speed_drop * any_hull + 1.6 * hard_crash) * non_suc
-    r_scrape = -wt["w_scrape"] * any_hull * non_suc - 3.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
+    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash) * non_suc
+    r_scrape = -wt["w_scrape"] * any_hull * non_suc - 4.0 * roof_hit * non_suc - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5 * non_suc
     r_stuck = (
-        -wt["w_stuck"] * thrust_stuck.astype(np.float32) * (1.0 + 0.08 * env.state.stuck_steps.astype(np.float32))
-        - 0.25 * idle_stall.astype(np.float32)
+        -wt["w_stuck"] * thrust_stuck.astype(np.float32) * esc
+        - 1.2 * idle_stall.astype(np.float32) * esc
     )
     # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
     thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
@@ -2047,10 +2050,10 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_speed": WeightBound(0.0, 0.8, 0.25, "Strong approach-speed reward toward next random hole"),
             "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
             "w_gate": WeightBound(5.0, 80.0, 45.0, "High bonus per random wall hole cleared (+ speed bonus)"),
-            "w_wall_hit": WeightBound(0.0, 10.0, 0.60, "Per-step penalty for hitting any wall (F/B/L/R)"),
-            "w_crash": WeightBound(0.0, 20.0, 2.5, "High-speed wall impact crash penalty"),
-            "w_scrape": WeightBound(0.0, 2.0, 0.15, "Hull scraping penalty"),
-            "w_stuck": WeightBound(0.0, 8.0, 1.8, "Strong penalty for thrusting with near-zero acceleration (wedged/stuck)"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong per-step penalty for hitting any wall (F/B/L/R)"),
+            "w_crash": WeightBound(0.0, 25.0, 10.0, "Strong high-speed wall impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.35, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 10.0, 2.5, "Even stronger escalating penalty for sitting still / getting stuck"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
             "w_success": WeightBound(50.0, 400.0, 250.0, "Large full-path finish bonus (+ up to +300 speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
@@ -2071,10 +2074,10 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_suction": WeightBound(0.0, 5.0, 1.8, "Suction engagement reward on random wall/ceiling suction exercises"),
             "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty (encourages wheels & suction over constant rockets)"),
             "w_stage": WeightBound(10.0, 100.0, 50.0, "Unused in 1-step mode (kept for compat)"),
-            "w_wall_hit": WeightBound(0.0, 10.0, 1.0, "Per-step penalty for hitting walls/obstacles"),
-            "w_crash": WeightBound(0.0, 20.0, 4.0, "High-speed impact crash penalty"),
-            "w_scrape": WeightBound(0.0, 2.0, 0.2, "Hull scraping penalty"),
-            "w_stuck": WeightBound(0.0, 8.0, 2.0, "Strong thrust-vs-acceleration stuck penalty"),
+            "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong per-step penalty for hitting walls/obstacles"),
+            "w_crash": WeightBound(0.0, 25.0, 10.0, "Strong high-speed impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 2.0, 0.35, "Hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 10.0, 2.5, "Even stronger escalating penalty for sitting still / getting stuck"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
             "w_success": WeightBound(50.0, 400.0, 250.0, "Large 1-step finish bonus (+ up to +288 normalized speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
