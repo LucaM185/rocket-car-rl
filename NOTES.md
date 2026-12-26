@@ -262,3 +262,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
   - **4-unseen-omni-worlds (`seeds 701..704`, 256 cars):**
     - **`gemma_best` (`gemma_r1_s3_c03`, promoted to `runs/level15_omni_proc_v5_gemma/best.pt`):** **`56.6%` overall SR** (NEW ALL-TIME BEST! vs `v4_mingru_base = 54.3%`, `random_best = 53.9%`), **`UP = 73.1%`** (`+16.1%` over `v4` and `+14.0%` over Random!), `DOWN = 75.2%`, `FLAT = 34.0%`, `SUCTION = 47.7%`, `spd = 7.4 m/s`, `air<8m = 85.8%` (vs `87.2%` base / `90.7%` Random).
     - Gemma winning human-behavior weights: `w_look=0.5, w_spin=1.0, w_hover=1.5, w_fuel=0.5, w_wall_hit=5.0, w_crash=25.0, w_flip=3.0, w_suction=6.0`. Live 3D Playground auto-detected `v5_gemma/best.pt`.
+- **Land-and-Park Objective Fix (`b3a93f9`) & `runs/level15_omni_proc_v6_land_and_park` (`13m3s`, `10,129 sps`, `7.86M` steps / `120` upd, resumed from `v5_gemma/best.pt`):**
+  - Fixed two structural bugs causing the floating swarm around the pole: (1) required `wheels >= 2`, `up_y > 0.80`, `speed < 3.0 m/s` held for `12` ticks (`0.4 s`) at `dist <= 3.5 m` (or `suction >= 0.25` held `10` ticks on suction targets), and (2) gated `idle_stall` to `dist > 4.5 m` so slowing down at the pole is rewarded instead of punished, plus flat-ground airborne/thruster penalties.
+  - **4-unseen-omni-worlds (`seeds 701..704`, `v5_gemma_before` → `v6_land_and_park`):**
+    - **Strict Land-and-Park SR:** `6.6% →` **`19.1%`** (**`2.9×`**, `UP 0% → 5.9%`, `DOWN 0% → 18.6%`, `SUCTION 26.1% → 47.7%`, climbing steeply at `upd 120`!).
+    - **Near-pole speed (`< 6 m`):** `8.1 →` **`4.8 m/s`** (`-40.7%`), **near-pole thrusters:** `0.284 →` **`0.201`** (`-29.2%`), **airborne `< 6 m`:** `95.7% →` **`81.8%`** (`-13.9%`).
+    - **High-spin (`> 2 rad/s`):** `6.2% →` **`2.8%`** (`-54.8%`), **wall hits:** `2,398 →` **`1,398`** (`-41.7%`). Live 3D Playground auto-loaded `v6_land_and_park/best.pt`.
