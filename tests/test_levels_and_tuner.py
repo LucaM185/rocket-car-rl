@@ -223,3 +223,24 @@ def test_mingru_equivalence_and_checkpoint(tmp_path):
     loaded, _, loaded_cfg, _ = load_checkpoint(ckpt_p)
     assert loaded.use_memory is True and loaded.mem_dim == 64
     assert loaded_cfg.use_memory is True and loaded_cfg.mem_dim == 64
+
+
+def test_prioritized_map_bank_and_failure_weights():
+    """Verify harder maps (lower SR) get sampled more often and receive higher gradient weight."""
+    from rocket_car.ppo import SimultaneousMixedEnv, _PrioritizedMapBank
+
+    bank = _PrioritizedMapBank(seed=0, max_size=8, replay_prob=1.0)
+    # Insert 1 hard map (SR=0.05) and 3 easy maps (SR=0.95)
+    for sd, sr in [(101, 0.05), (102, 0.95), (103, 0.95), (104, 0.95)]:
+        bank.active_seed = sd
+        bank.record(sr)
+    draws = [bank.sample_next_seed() for _ in range(400)]
+    hard_frac = draws.count(101) / len(draws)
+    assert hard_frac > 0.65, f"Expected hard map (SR=5%) to be sampled >65% of the time, got {hard_frac:.2f}"
+
+    mixed = SimultaneousMixedEnv(("level1_drive", "level11_vision_holes"), total_cars=8, seed=0)
+    mixed.envs[0].ep_successes = [1.0] * 16  # easy (100% SR)
+    mixed.envs[1].ep_successes = [0.0] * 16  # hard (0% SR)
+    car_w, w_map = mixed.env_sample_weights()
+    assert abs(float(car_w.mean()) - 1.0) < 1e-4
+    assert w_map["level11_vision_holes"] > 2.5 * w_map["level1_drive"]

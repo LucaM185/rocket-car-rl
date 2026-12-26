@@ -638,6 +638,44 @@ class _RunningReturnScale:
         return np.clip(rew / std, -10.0, 10.0).astype(np.float32)
 
 
+class _PrioritizedMapBank:
+    """Adaptive Failure-Weighted (Prioritized) Procedural Map Bank.
+
+    Tracks per-map-seed success rate (EMA) and replays harder maps (lowest SR)
+    with probability proportional to (1 - SR)^1.5 + 0.05, while still generating
+    fresh unseen maps 35% of the time for zero-shot generalization.
+    """
+
+    def __init__(self, seed: int = 0, max_size: int = 24, replay_prob: float = 0.65) -> None:
+        self.rng = np.random.default_rng(seed + 7771)
+        self.max_size = int(max_size)
+        self.replay_prob = float(replay_prob)
+        self.scores: dict[int, float] = {}
+        self.active_seed: int = int(self.rng.integers(10_000, 999_999))
+
+    def record(self, sr: float) -> None:
+        s = float(np.clip(sr, 0.0, 1.0))
+        if self.active_seed in self.scores:
+            self.scores[self.active_seed] = 0.5 * self.scores[self.active_seed] + 0.5 * s
+        else:
+            self.scores[self.active_seed] = s
+        if len(self.scores) > self.max_size:
+            # Evict the easiest (highest-SR) map so the bank focuses on hard maps!
+            easiest = max(self.scores.items(), key=lambda kv: kv[1])[0]
+            if easiest != self.active_seed:
+                self.scores.pop(easiest, None)
+
+    def sample_next_seed(self) -> int:
+        if len(self.scores) >= 4 and float(self.rng.random()) < self.replay_prob:
+            seeds = list(self.scores.keys())
+            weights = np.array([(1.0 - self.scores[k]) ** 1.5 + 0.05 for k in seeds], dtype=np.float64)
+            probs = weights / weights.sum()
+            self.active_seed = int(self.rng.choice(seeds, p=probs))
+        else:
+            self.active_seed = int(self.rng.integers(10_000, 999_999))
+        return self.active_seed
+
+
 class _SimProxy:
     """Lightweight concatenated lidar/peri_lidar buffer proxy for SimultaneousMixedEnv."""
 
@@ -694,6 +732,11 @@ class SimultaneousMixedEnv:
         self._trunc = np.zeros(self.num_cars, dtype=np.bool_)
         self.ep_successes: list[float] = []
         self.ep_returns: list[float] = []
+        self._map_banks: dict[str, _PrioritizedMapBank] = {
+            lvl: _PrioritizedMapBank(seed=seed + i * 313)
+            for i, lvl in enumerate(level_names)
+            if lvl in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc")
+        }
 
     def reset(self, seed: int | None = None) -> np.ndarray:
         for i, (e, (s, end)) in enumerate(zip(self.envs, self.slices)):
@@ -703,11 +746,29 @@ class SimultaneousMixedEnv:
             self.sim.peri_lidar[s:end] = e.sim.peri_lidar
         return self._obs.copy()
 
+    def env_sample_weights(self) -> tuple[np.ndarray, dict[str, float]]:
+        """Adaptive failure-weighted per-car loss weights: harder maps (lower SR) get higher gradient weight!"""
+        raw_w = []
+        for e in self.envs:
+            sr = float(np.mean(e.ep_successes[-128:])) if len(e.ep_successes) >= 8 else 0.5
+            raw_w.append(float(np.clip((1.0 - sr) ** 1.5 + 0.12, 0.35, 2.5)))
+        mean_w = max(1e-6, float(np.mean(raw_w)))
+        norm_w = [w / mean_w for w in raw_w]
+        car_w = np.ones(self.num_cars, dtype=np.float32)
+        weight_map: dict[str, float] = {}
+        for e, (s, end), w in zip(self.envs, self.slices, norm_w):
+            car_w[s:end] = np.float32(w)
+            weight_map[e.level_name] = round(w, 2)
+        return car_w, weight_map
+
     def randomize_procedural(self) -> np.ndarray:
-        """Randomize any procedural sub-environments (level11..level15) in-place."""
+        """Prioritized failure-weighted randomization for procedural sub-environments (level11..level15)."""
         for e, (s, end) in zip(self.envs, self.slices):
-            if e.level_name in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"):
-                o = e.randomize_layout()
+            bank = self._map_banks.get(e.level_name)
+            if bank is not None:
+                if e.ep_successes:
+                    bank.record(float(np.mean(e.ep_successes[-128:])))
+                o = e.randomize_layout(seed=bank.sample_next_seed())
                 if o is not None:
                     self._obs[s:end] = o
                     self.sim.lidar[s:end] = e.sim.lidar
@@ -947,19 +1008,26 @@ def train_ppo(
             pass
 
     _write_live_snapshot("training", 0, [], {}, [])
+    single_map_bank = (
+        _PrioritizedMapBank(seed=cfg.seed)
+        if (mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc"))
+        else None
+    )
 
     stopped_early = False
     for upd in range(1, num_updates + 1):
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
-        # Domain-randomize procedural worlds every 3 updates (works in both simultaneous mixed & single-level runs!)
+        # Failure-weighted prioritized map replay every 3 updates (works in both mixed & single procedural runs!)
         if mixed_env is not None and upd > 1 and (upd - 1) % 3 == 0:
             obs = mixed_env.randomize_procedural()
             if h_state is not None:
                 h_state.zero_()
-        elif mixed_env is None and cfg.level in ("level11_vision_holes", "level12_proc_arena", "level13_suction_lab", "level14_vertical_nav", "level15_omni_proc") and upd > 1 and (upd - 1) % 3 == 0:
-            new_obs = env.randomize_layout()
+        elif single_map_bank is not None and upd > 1 and (upd - 1) % 3 == 0:
+            if env.ep_successes:
+                single_map_bank.record(float(np.mean(env.ep_successes[-256:])))
+            new_obs = env.randomize_layout(seed=single_map_bank.sample_next_seed())
             if new_obs is not None:
                 obs = new_obs
                 if h_state is not None:
@@ -1064,6 +1132,12 @@ def train_ppo(
             adv[t] = last_gae
 
         ret = adv + buf_val
+        # Adaptive failure-weighted per-car loss weights (focuses gradient updates on maps where cars perform worse!)
+        if mixed_env is not None:
+            car_w_1d, _env_w_map = mixed_env.env_sample_weights()
+            buf_w = np.broadcast_to(car_w_1d[None, :], (T, N)).copy()
+        else:
+            buf_w = None
         use_mps_amp = bool(cfg.use_amp and device.type == "mps")
         pg_losses, vf_losses, ent_vals, kl_vals = [], [], [], []
         early_stop = False
@@ -1085,6 +1159,7 @@ def train_ppo(
             s_logp = torch.from_numpy(_to_seq(buf_logp)).to(device)
             s_adv = torch.from_numpy(_to_seq(adv)).to(device)
             s_ret = torch.from_numpy(_to_seq(ret)).to(device)
+            s_w = torch.from_numpy(_to_seq(buf_w)).to(device) if buf_w is not None else None
             s_done = torch.from_numpy(_to_seq((buf_term | buf_trunc).astype(np.float32))).to(device)
             s_h0 = torch.from_numpy(np.ascontiguousarray(buf_h0.reshape(S, model.mem_dim))).to(device)
 
@@ -1116,8 +1191,13 @@ def train_ppo(
                     mb_adv = s_adv[idx]
                     surr1 = ratio * mb_adv
                     surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * mb_adv
-                    pg_loss = -torch.min(surr1, surr2).mean()
-                    vf_loss = 0.5 * ((new_v - s_ret[idx]) ** 2).mean()
+                    if s_w is not None:
+                        mb_w = s_w[idx]
+                        pg_loss = -(torch.min(surr1, surr2) * mb_w).mean()
+                        vf_loss = 0.5 * (((new_v - s_ret[idx]) ** 2) * mb_w).mean()
+                    else:
+                        pg_loss = -torch.min(surr1, surr2).mean()
+                        vf_loss = 0.5 * ((new_v - s_ret[idx]) ** 2).mean()
                     ent_loss = ent.mean()
                     loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
 
@@ -1141,6 +1221,7 @@ def train_ppo(
             f_logp = torch.from_numpy(buf_logp.reshape(T * N)).to(device)
             f_adv = torch.from_numpy(adv.reshape(T * N)).to(device)
             f_ret = torch.from_numpy(ret.reshape(T * N)).to(device)
+            f_w = torch.from_numpy(buf_w.reshape(T * N)).to(device) if buf_w is not None else None
 
             f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
@@ -1168,8 +1249,13 @@ def train_ppo(
                     mb_adv = f_adv[idx]
                     surr1 = ratio * mb_adv
                     surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * mb_adv
-                    pg_loss = -torch.min(surr1, surr2).mean()
-                    vf_loss = 0.5 * ((new_v - f_ret[idx]) ** 2).mean()
+                    if f_w is not None:
+                        mb_w = f_w[idx]
+                        pg_loss = -(torch.min(surr1, surr2) * mb_w).mean()
+                        vf_loss = 0.5 * (((new_v - f_ret[idx]) ** 2) * mb_w).mean()
+                    else:
+                        pg_loss = -torch.min(surr1, surr2).mean()
+                        vf_loss = 0.5 * ((new_v - f_ret[idx]) ** 2).mean()
                     ent_loss = ent.mean()
                     loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
 
