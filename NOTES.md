@@ -256,3 +256,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - `--mmap` + `-ot "per_layer_token_embd\.weight=CPU,token_embd\.weight=CPU"` → **`1,668.00 MiB` (`CPU_Mapped`)** streamed from SSD via OS mmap instead of Metal VRAM.
     - `-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 65536 -np 16 --cache-reuse 256 --reasoning-budget 0` → **64K Q8_0 KV cache (`16 × 4,096` slots)** takes only **`306.00 MiB`** (`204 + 102 MiB`) on Metal!
     - **Measured live 16-concurrent structured JSON-schema batch:** `9.97 s` startup, `81.79 s` for 16 concurrent proposals (**`16/16` valid**, `0` fallbacks), auto-terminated via `unload()` before PPO starts.
+- **Gemma 4 E2B (`llama.cpp`) vs Random Search Human-Behavior Tuning (`runs/tune_omni_human_v1`, `21m18s`, 2 rounds × 8 candidates, resuming `v4_mingru/best.pt`):**
+  - Both Round 1 (`65.8 s`, `vision=off`) and Round 2 (`119.1 s`, `vision=ON` reading `outcome_map.png` via `mmproj`) achieved **`16/16` (100%) valid** JSON-schema proposals with zero fallbacks.
+  - **Fixed eval seed (tuning metric):** tie at **`52.3%` vs `52.3%`** (`ret = 785.1` Gemma vs `300.8` Random).
+  - **4-unseen-omni-worlds (`seeds 701..704`, 256 cars):**
+    - **`gemma_best` (`gemma_r1_s3_c03`, promoted to `runs/level15_omni_proc_v5_gemma/best.pt`):** **`56.6%` overall SR** (NEW ALL-TIME BEST! vs `v4_mingru_base = 54.3%`, `random_best = 53.9%`), **`UP = 73.1%`** (`+16.1%` over `v4` and `+14.0%` over Random!), `DOWN = 75.2%`, `FLAT = 34.0%`, `SUCTION = 47.7%`, `spd = 7.4 m/s`, `air<8m = 85.8%` (vs `87.2%` base / `90.7%` Random).
+    - Gemma winning human-behavior weights: `w_look=0.5, w_spin=1.0, w_hover=1.5, w_fuel=0.5, w_wall_hit=5.0, w_crash=25.0, w_flip=3.0, w_suction=6.0`. Live 3D Playground auto-detected `v5_gemma/best.pt`.
