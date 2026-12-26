@@ -15,6 +15,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import time
 from typing import Any
 import urllib.request
@@ -208,6 +210,190 @@ class OllamaBackend(LLMBackend):
             pass
 
 
+class LlamaCppBackend(LLMBackend):
+    """Direct llama.cpp (`llama-server`) backend tuned for Apple Silicon unified memory:
+
+    - Streams Gemma 4 E2B's massive 262k-vocab embedding tables (`per_layer_token_embd.weight`
+      and `token_embd.weight`) from disk via OS `--mmap` on CPU (`-ot ...=CPU`, no `--mlock`),
+      freeing Metal VRAM for a large quantized KV cache (`-c 65536`, `-ctk q8_0 -ctv q8_0`,
+      `-fa on`, `-np 16`, `--cache-reuse 256`).
+    - Starts `llama-server` on demand for the proposal batch and terminates it in `unload()`
+      so 100% of RAM/GPU is freed before PPO training starts.
+    """
+
+    def __init__(
+        self,
+        gguf_path: str | None = None,
+        hf_repo: str = "ggml-org/gemma-4-E2B-it-GGUF:Q4_0",
+        mmproj_path: str | None = None,
+        host: str = "127.0.0.1",
+        port: int = 18081,
+        ctx_size: int = 65536,
+        kv_type: str = "q8_0",
+        parallel_slots: int = 16,
+        stream_embeddings_from_disk: bool = True,
+        server_bin: str = "llama-server",
+        timeout_s: float = 180.0,
+    ) -> None:
+        self.gguf_path = gguf_path
+        self.hf_repo = hf_repo
+        self.mmproj_path = mmproj_path
+        self.host = host
+        self.port = int(port)
+        self.ctx_size = int(ctx_size)
+        self.kv_type = str(kv_type)
+        self.parallel_slots = int(parallel_slots)
+        self.stream_embeddings_from_disk = bool(stream_embeddings_from_disk)
+        self.server_bin = server_bin
+        self.timeout_s = float(timeout_s)
+        self._proc: subprocess.Popen[Any] | None = None
+        self._log_path = Path(tempfile.gettempdir()) / f"llama_server_{self.port}.log"
+        self.last_startup_log: str = ""
+
+    @property
+    def name(self) -> str:
+        src = Path(self.gguf_path).name if self.gguf_path else self.hf_repo
+        return f"llama.cpp:{src}(ctx={self.ctx_size},kv={self.kv_type},mmap_embd={self.stream_embeddings_from_disk})"
+
+    def _build_cmd(self) -> list[str]:
+        cmd = [
+            self.server_bin,
+            "--host", self.host,
+            "--port", str(self.port),
+            "-ngl", "99",
+            "--mmap",
+            "-fa", "on",
+            "-ctk", self.kv_type,
+            "-ctv", self.kv_type,
+            "-c", str(self.ctx_size),
+            "-np", str(self.parallel_slots),
+            "--cache-reuse", "256",
+            "--reasoning-budget", "0",
+        ]
+        # Auto-detect locally cached standalone Gemma 4 E2B GGUF + mmproj to avoid HF network startup latency
+        cache_dir = Path.home() / "Library" / "Caches" / "llama.cpp"
+        default_gguf = cache_dir / "gemma-4-E2B-it-Q4_0.gguf"
+        default_mmproj = cache_dir / "mmproj-gemma-4-E2B-it-Q8_0.gguf"
+        gguf = self.gguf_path or (str(default_gguf) if default_gguf.exists() else None)
+        mmproj = self.mmproj_path or (str(default_mmproj) if default_mmproj.exists() else None)
+        if gguf:
+            cmd += ["-m", gguf]
+        else:
+            cmd += ["-hf", self.hf_repo]
+        if mmproj:
+            cmd += ["--mmproj", mmproj]
+        if self.stream_embeddings_from_disk:
+            # Keep 262k-vocab embedding tables mmap-streamed from disk on CPU instead of Metal VRAM
+            cmd += ["-ot", r"per_layer_token_embd\.weight=CPU,token_embd\.weight=CPU"]
+        return cmd
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        cmd = self._build_cmd()
+        self._log_f = open(self._log_path, "w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=self._log_f,
+            stderr=subprocess.STDOUT,
+        )
+        t0 = time.perf_counter()
+        health_url = f"http://{self.host}:{self.port}/health"
+        while time.perf_counter() - t0 < self.timeout_s:
+            if self._proc.poll() is not None:
+                self._log_f.flush()
+                out = self._log_path.read_text(encoding="utf-8", errors="replace")
+                self.last_startup_log = out[-2000:]
+                raise RuntimeError(f"llama-server exited early (code={self._proc.returncode}): {self.last_startup_log}")
+            try:
+                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.25)
+        self.unload()
+        raise TimeoutError(f"llama-server did not become ready on {health_url} within {self.timeout_s:.0f}s")
+
+    def _one(self, prompt: str, image_b64: str | None = None, json_schema: dict[str, Any] | None = None) -> str:
+        if image_b64:
+            content: Any = [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+            ]
+        else:
+            content = prompt
+        body: dict[str, Any] = {
+            "model": "gemma4-e2b",
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.9,
+            "max_tokens": 480,
+            "cache_prompt": True,
+        }
+        if json_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "reward_weights", "strict": True, "schema": json_schema},
+            }
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://{self.host}:{self.port}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data["choices"][0]["message"]["content"])
+        except Exception:
+            if image_b64:
+                return self._one(prompt, image_b64=None, json_schema=json_schema)
+            raise
+
+    def propose_batch(
+        self,
+        prompts: list[str],
+        concurrency: int = 16,
+        image_b64: str | None = None,
+        json_schema: dict[str, Any] | None = None,
+    ) -> list[str]:
+        self._ensure_started()
+        results = [""] * len(prompts)
+        workers = max(1, min(concurrency, self.parallel_slots, len(prompts)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            fut_map = {ex.submit(self._one, p, image_b64, json_schema): i for i, p in enumerate(prompts)}
+            for fut in as_completed(fut_map):
+                idx = fut_map[fut]
+                try:
+                    results[idx] = fut.result()
+                except Exception as exc:
+                    results[idx] = f"ERROR: {exc}"
+        return results
+
+    def unload(self) -> None:
+        """Terminate llama-server cleanly to free 100% of RAM & Metal GPU before PPO training."""
+        if self._proc is None:
+            return
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=5.0)
+        except Exception:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=3.0)
+            except Exception:
+                pass
+        finally:
+            self._proc = None
+            lf = getattr(self, "_log_f", None)
+            if lf is not None:
+                try:
+                    lf.close()
+                except Exception:
+                    pass
+                self._log_f = None
+
+
 def build_weights_json_schema(bounds: dict[str, WeightBound]) -> dict[str, Any]:
     """Build an Ollama structured-output JSON schema guaranteeing every weight key is emitted."""
     props: dict[str, Any] = {k: {"type": "number"} for k in bounds.keys()}
@@ -273,7 +459,14 @@ class TuneConfig:
     rollout_steps: int = 32
     time_budget_s: float = 3600.0
     seed: int = 42
+    backend: str = "llama_cpp"  # "llama_cpp" (direct mmap embeddings + large KV cache) or "ollama"
     model: str = "gemma4:e2b"
+    gguf_path: str | None = None
+    hf_repo: str = "ggml-org/gemma-4-E2B-it-GGUF:Q4_0"
+    mmproj_path: str | None = None
+    ctx_size: int = 65536
+    kv_type: str = "q8_0"
+    stream_embeddings_from_disk: bool = True
     numba_threads: int = 8
     torch_threads: int = 2
     device: str = "auto"
@@ -401,7 +594,18 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
     state_path = out_dir / "state.json"
 
     if backend is None:
-        backend = OllamaBackend(model=cfg.model)
+        if cfg.backend == "llama_cpp":
+            backend = LlamaCppBackend(
+                gguf_path=cfg.gguf_path,
+                hf_repo=cfg.hf_repo,
+                mmproj_path=cfg.mmproj_path,
+                ctx_size=cfg.ctx_size,
+                kv_type=cfg.kv_type,
+                parallel_slots=cfg.concurrency,
+                stream_embeddings_from_disk=cfg.stream_embeddings_from_disk,
+            )
+        else:
+            backend = OllamaBackend(model=cfg.model)
 
     rng = np.random.default_rng(cfg.seed)
     t_start = time.perf_counter()

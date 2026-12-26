@@ -20,7 +20,13 @@ def main() -> None:
     p.add_argument("--num-cars", type=int, default=512)
     p.add_argument("--device", choices=["auto", "cpu", "mps"], default="mps")
     p.add_argument("--time-budget", type=float, default=3600.0)
+    p.add_argument("--backend", choices=["llama_cpp", "ollama"], default="llama_cpp")
     p.add_argument("--model", type=str, default="gemma4:e2b")
+    p.add_argument("--gguf", type=str, default=None, help="Optional local GGUF path for llama.cpp")
+    p.add_argument("--hf-repo", type=str, default="ggml-org/gemma-4-E2B-it-GGUF:Q4_0", help="HuggingFace GGUF repo[:quant] for llama.cpp")
+    p.add_argument("--mmproj", type=str, default=None, help="Optional local mmproj GGUF path for vision")
+    p.add_argument("--ctx-size", type=int, default=65536, help="Total KV cache context size across slots (default 64K)")
+    p.add_argument("--kv-type", type=str, default="q8_0", help="KV cache quantization type (q8_0, q4_0, f16)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--numba-threads", type=int, default=8)
     p.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to fine-tune each candidate from")
@@ -39,7 +45,13 @@ def main() -> None:
         num_cars=args.num_cars,
         device=args.device,
         time_budget_s=args.time_budget,
+        backend=args.backend,
         model=args.model,
+        gguf_path=args.gguf,
+        hf_repo=args.hf_repo,
+        mmproj_path=args.mmproj,
+        ctx_size=args.ctx_size,
+        kv_type=args.kv_type,
         seed=args.seed,
         numba_threads=args.numba_threads,
         resume_from=args.resume,
