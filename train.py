@@ -16,6 +16,7 @@ def main() -> None:
     p.add_argument("--rollout-steps", type=int, default=64)
     p.add_argument("--total-steps", type=int, default=1_500_000)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--ent-coef", type=float, default=0.0015)
     p.add_argument("--device", choices=["auto", "cpu", "mps"], default="auto")
     p.add_argument("--numba-threads", type=int, default=4)
     p.add_argument("--torch-threads", type=int, default=2)
@@ -59,6 +60,7 @@ def main() -> None:
         rollout_steps=args.rollout_steps,
         total_steps=args.total_steps,
         lr=args.lr,
+        ent_coef=args.ent_coef,
         device=args.device,
         numba_threads=args.numba_threads,
         torch_threads=args.torch_threads,

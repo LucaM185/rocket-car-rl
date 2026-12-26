@@ -1531,40 +1531,48 @@ def _rew_level11(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Fixed objective: pass all 6 random walls and reach the end zone (z >= 138m)
     finished = (pos[:, 2] >= 138.0) & (~fell_mask) & (~belly_fail)
 
-    # Physics-based stuck detector + VERY strong anti-sitting-still penalty (prevents reward-hacking crash avoidance by stopping!)
+    # Physics-based stuck detector + BIG escalating penalty for staying still BEFORE reaching the goal!
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished)
-    idle_stall = (speed < 2.5) & (~finished)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 3.5) & (accel_mag < 3.5) & (~finished)
+    idle_stall = (speed < 3.5) & (~finished)
     is_stuck = thrust_stuck | idle_stall
-    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
-    esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
+    env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 50), 0)
+    esc = 1.0 + 0.06 * env.state.stuck_steps.astype(np.float32)
+
+    # Frontier exploration bonus: reward every new meter of corridor (+Z) reached without hitting walls!
+    new_max_z = np.maximum(env.state.prev_h_cap, pos[:, 2]).astype(np.float32)
+    delta_explore = np.clip(new_max_z - env.state.prev_h_cap, 0.0, 5.0).astype(np.float32)
+    env.state.prev_h_cap = new_max_z
 
     r_prog = wt["w_progress"] * delta_prog
+    r_explore = wt.get("w_explore", 1.2) * delta_explore * (1.0 - wall_hit)
     r_speed = wt.get("w_speed", 0.25) * approach_spd * (1.0 - wall_hit)
-    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel)
+    # Way stronger reward for looking in the direction of movement (2D XZ dot product of heading & velocity)
+    r_look = wt.get("w_look", 0.65) * _heading_vel_align_xz(quat, vel) * (1.0 - wall_hit)
     gate_spd_bonus = 15.0 * np.clip(vel[:, 2] / 18.0, 0.0, 1.0).astype(np.float32)
-    r_gate = (wt["w_gate"] + gate_spd_bonus) * newly_cleared
+    r_gate = (wt["w_gate"] + gate_spd_bonus + 12.0 * (1.0 - wall_hit)) * newly_cleared
     r_wall = -wt["w_wall_hit"] * wall_hit
-    r_crash = -wt["w_crash"] * (0.30 * speed_drop * any_hull + 1.8 * hard_crash)
-    r_scrape = -wt["w_scrape"] * any_hull - 4.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
+    r_crash = -wt["w_crash"] * (0.35 * speed_drop * any_hull + 2.2 * hard_crash)
+    r_scrape = -wt["w_scrape"] * any_hull - 5.0 * roof_hit - 14.0 * belly_fail.astype(np.float32)
     r_flip = -wt["w_flip"] * np.maximum(0.0, 0.55 - up_y) * 0.5
     r_stuck = (
-        -wt.get("w_stuck", 1.5) * thrust_stuck.astype(np.float32) * esc
-        - 0.60 * idle_stall.astype(np.float32) * esc
+        -wt.get("w_stuck", 3.5) * thrust_stuck.astype(np.float32) * esc
+        - 2.20 * idle_stall.astype(np.float32) * esc
     )
     time_rem = np.clip(1.0 - (env.state.sim_time * float(env.config.policy_hz)) / float(max(1, env.config.max_episode_steps)), 0.0, 1.0)
     r_succ = (
         (wt["w_success"] + 300.0 * time_rem) * finished.astype(np.float32)
-        + 80.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
+        + 120.0 * (finished & (~env.state.crashed_ever)).astype(np.float32)
     )
     r_fall = -wt["w_fall"] * fell_mask.astype(np.float32)
     r_time = np.full_like(delta_prog, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_speed + r_look + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_explore + r_speed + r_look + r_gate + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
+        "explore": r_explore,
         "speed": r_speed,
         "look_xz": r_look,
         "gate": r_gate,
@@ -2679,13 +2687,14 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
         objective_text="Use Fovea + 360° Lidar vision to locate and fly cleanly through 6 procedurally randomized wall holes in an enclosed corridor without hitting walls.",
         weight_bounds={
             "w_progress": WeightBound(0.5, 5.0, 2.5, "Privileged potential-based progress toward next random hole (obs stays vision-only)"),
+            "w_explore": WeightBound(0.0, 4.0, 1.2, "Frontier exploration bonus per new meter of corridor explored cleanly"),
             "w_speed": WeightBound(0.0, 0.8, 0.25, "Strong approach-speed reward toward next random hole"),
-            "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
-            "w_gate": WeightBound(5.0, 80.0, 45.0, "High bonus per random wall hole cleared (+ speed bonus)"),
-            "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong per-step penalty for hitting any wall (F/B/L/R)"),
-            "w_crash": WeightBound(0.0, 25.0, 10.0, "Strong high-speed wall impact crash penalty"),
-            "w_scrape": WeightBound(0.0, 2.0, 0.35, "Hull scraping penalty"),
-            "w_stuck": WeightBound(0.0, 10.0, 2.5, "Even stronger escalating penalty for sitting still / getting stuck"),
+            "w_look": WeightBound(0.0, 1.5, 0.65, "Way stronger 2D XZ dot-product reward for looking in direction of movement"),
+            "w_gate": WeightBound(5.0, 80.0, 45.0, "High bonus per random wall hole cleared (+ speed & clean bonus)"),
+            "w_wall_hit": WeightBound(0.0, 12.0, 4.5, "Very strong per-step penalty for hitting any wall (F/B/L/R)"),
+            "w_crash": WeightBound(0.0, 35.0, 20.0, "Very strong high-speed wall impact crash penalty"),
+            "w_scrape": WeightBound(0.0, 3.0, 0.80, "Strong hull scraping penalty"),
+            "w_stuck": WeightBound(0.0, 10.0, 3.5, "Big escalating penalty for staying still / getting stuck before goal"),
             "w_flip": WeightBound(0.0, 4.0, 0.5, "Anti-tilt/flip penalty"),
             "w_success": WeightBound(50.0, 400.0, 250.0, "Large full-path finish bonus (+ up to +300 speed bonus)"),
             "w_fall": WeightBound(2.0, 30.0, 10.0, "Fall / NaN penalty"),
