@@ -250,3 +250,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - **Overall SR:** `48.4% →` **`54.3%`** (`+5.9%`, new best!)
     - **`UP`:** `40.7% →` **`57.0%`** (`+16.3%`!), **`DOWN`:** `72.2% →` **`76.9%`** (`v4_final`: `79.4%`), **`FLAT`:** `28.2% →` **`36.0%`** (`+7.8%`), **`SUCTION`:** `0.0% (v3) →` **`47.7%`**.
     - **Spin (`> 2.0 rad/s`):** `21.7% →` **`4.0%`** (`-81.6%`), **Wall hits:** `1,831 →` **`1,330`** (`-27.4%`). Live 3D Playground swapped onto `v4_mingru/best.pt`.
+- **Near-Target Orbit/Hover Penalties (`5de5d1f`) + Direct `llama.cpp` Gemma 4 E2B Backend (`1d3551c`):**
+  - Added tunable `r_orbit` (`w_orbit = 0.22`) and `r_hover` (`w_hover = 0.75`) near-target penalties (`dist < 10 m`) in `rocket_car/levels.py` and exposed `w_spin`, `w_orbit`, `w_hover` to Gemma 4 E2B with human-like path `style_goal` + `--resume` fine-tuning support.
+  - Built `LlamaCppBackend` directly on `/opt/homebrew/bin/llama-server` (`ggml-org/gemma-4-E2B-it-GGUF:Q4_0` `2.6 GB` + `mmproj-gemma-4-E2B-it-Q8_0.gguf` `532 MB` cached in `~/Library/Caches/llama.cpp/`):
+    - `--mmap` + `-ot "per_layer_token_embd\.weight=CPU,token_embd\.weight=CPU"` → **`1,668.00 MiB` (`CPU_Mapped`)** streamed from SSD via OS mmap instead of Metal VRAM.
+    - `-ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 65536 -np 16 --cache-reuse 256 --reasoning-budget 0` → **64K Q8_0 KV cache (`16 × 4,096` slots)** takes only **`306.00 MiB`** (`204 + 102 MiB`) on Metal!
+    - **Measured live 16-concurrent structured JSON-schema batch:** `9.97 s` startup, `81.79 s` for 16 concurrent proposals (**`16/16` valid**, `0` fallbacks), auto-terminated via `unload()` before PPO starts.
