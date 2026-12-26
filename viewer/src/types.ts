@@ -28,7 +28,10 @@ export interface DebugFrame {
   hull_collision?: number[]; // 7 flags: [front, back, left, right, top, bottom, any_hull]
   action: number[]; // 9 continuous actions
   rew: number;
+  cumRew?: number;
+  selectedCar?: number;
   terms: Record<string, number>;
+  cumTerms?: Record<string, number>;
 }
 
 export interface ReplayHeader {
@@ -76,8 +79,9 @@ export interface CarState {
   wheelContact: [boolean, boolean, boolean, boolean];
   speed: number;
   reward: number;
+  cumReward?: number;
   vel: [number, number, number]; // world velocity (estimated or from debug_car0)
 }
 
 export type CameraMode = "orbit" | "follow" | "cinematic";
-export type CarCountMode = "1" | "50" | "all";
+export type CarCountMode = "1" | "5" | "10" | "30" | "50" | "all";

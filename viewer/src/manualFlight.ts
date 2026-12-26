@@ -255,6 +255,9 @@ export class ManualFlightClient {
             };
             const ext = msg as {
               num_cars?: number;
+              selected_car?: number;
+              cum_reward?: number;
+              cum_terms?: Record<string, number>;
               cars_pos?: number[];
               cars_quat?: number[];
               cars_wspin?: number[];
@@ -263,12 +266,16 @@ export class ManualFlightClient {
               cars_thr?: number[];
               cars_suc?: number[];
               cars_snorm?: number[];
+              cars_rew?: number[];
+              cars_cum_rew?: number[];
             };
+            const selIdx = ext.selected_car ?? 0;
+            car0.cumReward = ext.cum_reward ?? car0.reward;
             const cars: CarState[] = [];
             const nc = ext.num_cars ?? 1;
             if (ext.cars_pos && ext.cars_quat && ext.cars_pos.length >= nc * 3) {
               for (let i = 0; i < nc; i++) {
-                if (i === 0) {
+                if (i === selIdx) {
                   cars.push(car0);
                   continue;
                 }
@@ -309,7 +316,8 @@ export class ManualFlightClient {
                       ]
                     : [false, false, false, false],
                   speed: 0,
-                  reward: 0,
+                  reward: ext.cars_rew ? ext.cars_rew[i] : 0,
+                  cumReward: ext.cars_cum_rew ? ext.cars_cum_rew[i] : 0,
                   vel: [0, 0, 0],
                 });
               }
@@ -337,7 +345,10 @@ export class ManualFlightClient {
                 hull_collision: msg.hull_collision ?? [0, 0, 0, 0, 0, 0, 0],
                 action: msg.action ?? this.computeAction(),
                 rew: msg.reward ?? 0,
+                cumRew: ext.cum_reward ?? msg.reward ?? 0,
+                selectedCar: selIdx,
                 terms: msg.terms ?? {},
+                cumTerms: ext.cum_terms ?? {},
               },
               goal: msg.goal,
             };
@@ -546,9 +557,14 @@ export class ManualFlightClient {
       dst.wheelContact[2] = c1.wheelContact[2]; dst.wheelContact[3] = c1.wheelContact[3];
       dst.speed = c1.speed;
       dst.reward = c1.reward;
+      dst.cumReward = c1.cumReward;
       dst.vel[0] = c1.vel[0]; dst.vel[1] = c1.vel[1]; dst.vel[2] = c1.vel[2];
     }
     return cur;
+  }
+
+  public sendSelectCar(idx: number): void {
+    this.sendCommand({ type: "select_car", idx });
   }
 
   public dispose(): void {

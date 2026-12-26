@@ -139,35 +139,129 @@ def _build_catalog() -> dict[str, Any]:
     }
 
 
+class _LiveRewardTracker:
+    """Lightweight LevelEnv-compatible shim so live_server computes exact per-car & per-category rewards."""
+
+    def __init__(self, sim: RocketCarSim, level_name: str, difficulty: float = 0.0) -> None:
+        from .levels import LevelState
+        self.sim = sim
+        self.level_name = level_name
+        self.config = sim.config
+        self.difficulty = float(difficulty)
+        self.spec = LEVEL_SPECS.get(level_name)
+        self.reward_weights = self.spec.default_weights() if self.spec is not None else {}
+        self.state = LevelState(sim.num_cars)
+        self.vision_holes: np.ndarray | None = None
+        self.proc_waypoints: np.ndarray | None = None
+        self.tick_rew = np.zeros(sim.num_cars, dtype=np.float32)
+        self.cum_rew = np.zeros(sim.num_cars, dtype=np.float32)
+        self.tick_terms: dict[str, np.ndarray] = {}
+        self.cum_terms: dict[str, np.ndarray] = {}
+        self.reset_all()
+
+    def reset_all(self) -> None:
+        n = self.sim.num_cars
+        mask = np.ones(n, dtype=np.bool_)
+        self.state.reset_mask(mask, self.sim.pos, self.sim.car_goals[0])
+        self.state.prev_dist[:] = np.linalg.norm(self.sim.car_goals - self.sim.pos, axis=1).astype(np.float32)
+        self.state.prev_vert_err[:] = np.abs(self.sim.car_goals[:, 1] - self.sim.pos[:, 1]).astype(np.float32)
+        self.state.prev_h_cap[:] = np.maximum(10.0, self.state.prev_dist)
+        self.tick_rew.fill(0.0)
+        self.cum_rew.fill(0.0)
+        self.tick_terms.clear()
+        self.cum_terms.clear()
+
+    def reset_car(self, ci: int) -> None:
+        m = np.zeros(self.sim.num_cars, dtype=np.bool_)
+        m[ci] = True
+        self.state.reset_mask(m, self.sim.pos, self.sim.car_goals[ci])
+        self.state.prev_dist[ci] = float(np.linalg.norm(self.sim.car_goals[ci] - self.sim.pos[ci]))
+        self.state.prev_vert_err[ci] = abs(float(self.sim.car_goals[ci, 1] - self.sim.pos[ci, 1]))
+        self.state.prev_h_cap[ci] = max(10.0, float(self.state.prev_dist[ci]))
+        self.tick_rew[ci] = 0.0
+        self.cum_rew[ci] = 0.0
+        for arr in self.tick_terms.values():
+            arr[ci] = 0.0
+        for arr in self.cum_terms.values():
+            arr[ci] = 0.0
+
+    def step_eval(self, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, actions) -> None:
+        if self.spec is None:
+            self.tick_rew[:] = self.sim.rew
+            self.cum_rew += self.sim.rew
+            return
+        try:
+            self.state.sim_time += np.float32(1.0 / float(self.config.policy_hz))
+            fell = (self.sim.pos[:, 1] < -8.0) | (~np.all(np.isfinite(self.sim.pos), axis=1))
+            rew, terms, _succ, _fail = self.spec.compute_reward_and_success(
+                self, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell, actions
+            )
+            rew = np.nan_to_num(rew, nan=0.0, posinf=50.0, neginf=-50.0).astype(np.float32)
+            self.tick_rew[:] = rew
+            self.cum_rew += rew
+            for k, arr in terms.items():
+                a = np.nan_to_num(arr, nan=0.0, posinf=50.0, neginf=-50.0).astype(np.float32)
+                self.tick_terms[k] = a
+                if k not in self.cum_terms:
+                    self.cum_terms[k] = np.zeros(self.sim.num_cars, dtype=np.float32)
+                self.cum_terms[k] += a
+        except Exception:
+            self.tick_rew[:] = self.sim.rew
+            self.cum_rew += self.sim.rew
+
+
 def _pack_state(
     sim: RocketCarSim,
     show_n: int,
     mode_tag: str = "sim",
     display_goal: list[float] | None = None,
+    selected_car: int = 0,
+    rew_tracker: _LiveRewardTracker | None = None,
 ) -> dict[str, Any]:
     n = min(show_n, sim.num_cars)
+    sel = max(0, min(selected_car, n - 1))
+    sel_terms: dict[str, float] = {}
+    sel_cum_terms: dict[str, float] = {}
+    if rew_tracker is not None:
+        sel_rew = float(rew_tracker.tick_rew[sel])
+        sel_cum = float(rew_tracker.cum_rew[sel])
+        cars_rew = np.round(rew_tracker.tick_rew[:n], 3).tolist()
+        cars_cum_rew = np.round(rew_tracker.cum_rew[:n], 1).tolist()
+        for k, arr in rew_tracker.tick_terms.items():
+            sel_terms[k] = round(float(arr[sel]), 4)
+        for k, arr in rew_tracker.cum_terms.items():
+            sel_cum_terms[k] = round(float(arr[sel]), 2)
+    else:
+        sel_rew = float(sim.rew[sel])
+        sel_cum = sel_rew
+        cars_rew = np.round(sim.rew[:n], 3).tolist()
+        cars_cum_rew = cars_rew
     return {
         "type": "state",
         "source": mode_tag,
         "num_cars": n,
-        "pos": sim.pos[0].tolist(),
-        "quat": sim.quat[0].tolist(),
-        "vel": sim.vel[0].tolist(),
-        "angvel": sim.angvel[0].tolist(),
-        "wheel_spin": sim.wheel_spin[0].tolist(),
-        "wheel_steer": sim.wheel_steer[0].tolist(),
-        "wheel_contact": sim.wheel_contact[0].tolist(),
-        "hull_collision": sim.hull_collision[0].tolist(),
-        "thruster_level": sim.thruster_level[0].tolist(),
-        "suction_strength": float(sim.suction_strength[0]),
-        "suction_normal": sim.suction_normal[0].tolist(),
-        "rays": sim.obs[0, 27:43].tolist(),
-        "lidar": [round(float(x), 2) for x in sim.lidar[0]],
-        "peri_lidar": [round(float(x), 2) for x in sim.peri_lidar[0]],
-        "action": sim.prev_action[0].tolist(),
-        "goal": display_goal if display_goal is not None else sim.car_goals[0].tolist(),
-        "reward": float(sim.rew[0]),
-        "speed": float(np.linalg.norm(sim.vel[0])),
+        "selected_car": sel,
+        "pos": sim.pos[sel].tolist(),
+        "quat": sim.quat[sel].tolist(),
+        "vel": sim.vel[sel].tolist(),
+        "angvel": sim.angvel[sel].tolist(),
+        "wheel_spin": sim.wheel_spin[sel].tolist(),
+        "wheel_steer": sim.wheel_steer[sel].tolist(),
+        "wheel_contact": sim.wheel_contact[sel].tolist(),
+        "hull_collision": sim.hull_collision[sel].tolist(),
+        "thruster_level": sim.thruster_level[sel].tolist(),
+        "suction_strength": float(sim.suction_strength[sel]),
+        "suction_normal": sim.suction_normal[sel].tolist(),
+        "rays": sim.obs[sel, 27:43].tolist(),
+        "lidar": [round(float(x), 2) for x in sim.lidar[sel]],
+        "peri_lidar": [round(float(x), 2) for x in sim.peri_lidar[sel]],
+        "action": sim.prev_action[sel].tolist(),
+        "goal": display_goal if display_goal is not None else sim.car_goals[sel].tolist(),
+        "reward": sel_rew,
+        "cum_reward": sel_cum,
+        "terms": sel_terms,
+        "cum_terms": sel_cum_terms,
+        "speed": float(np.linalg.norm(sim.vel[sel])),
         "cars_pos": np.round(sim.pos[:n], 3).reshape(-1).tolist(),
         "cars_quat": np.round(sim.quat[:n], 4).reshape(-1).tolist(),
         "cars_wspin": np.round(sim.wheel_spin[:n], 2).reshape(-1).tolist(),
@@ -176,6 +270,8 @@ def _pack_state(
         "cars_thr": np.round(sim.thruster_level[:n], 2).reshape(-1).tolist(),
         "cars_suc": np.round(sim.suction_strength[:n], 2).tolist(),
         "cars_snorm": np.round(sim.suction_normal[:n], 2).reshape(-1).tolist(),
+        "cars_rew": cars_rew,
+        "cars_cum_rew": cars_cum_rew,
     }
 
 
@@ -334,6 +430,8 @@ async def run_server(
         "proc_wp_cooldown": 0,
         "stuck_ticks": None,
         "h_state": None,
+        "selected_car": 0,
+        "rew_tracker": None,
         "sim_dt": 1.0 / 30.0,
     }
 
@@ -414,6 +512,8 @@ async def run_server(
         state["proc_wp_cooldown"] = 0
         state["stuck_ticks"] = np.zeros(n_cars, dtype=np.int32)
         state["h_state"] = model_obj.init_hidden(n_cars, torch.device("cpu")) if model_obj is not None else None
+        state["selected_car"] = 0
+        state["rew_tracker"] = _LiveRewardTracker(sim, lvl, difficulty=0.0)
         state["manual_pole_active"] = False
         state["manual_pole_pos"] = None
         state["sim_dt"] = 1.0 / cfg.policy_hz
@@ -459,6 +559,8 @@ async def run_server(
             sim.reset(seed=int(rng.integers(0, 1_000_000)))
             if state["h_state"] is not None:
                 state["h_state"].zero_()
+            if state["rew_tracker"] is not None:
+                state["rew_tracker"].reset_all()
             if state["stuck_ticks"] is not None:
                 state["stuck_ticks"].fill(0)
             gwps = state["gauntlet_wps"]
@@ -732,7 +834,16 @@ async def run_server(
                     )
                     state["h_state"] = h_next
                     act_arr[:, :] = act_t.numpy()
+            pre_pos = sim.pos.copy()
+            pre_vel = sim.vel.copy()
+            pre_quat = sim.quat.copy()
+            pre_ang = sim.angvel.copy()
+            pre_wc = sim.wheel_contact.copy()
+            pre_suc = sim.suction_strength.copy()
             sim.step(act_arr)
+            rt = state.get("rew_tracker")
+            if rt is not None:
+                rt.step_eval(pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, act_arr)
             gwps = state["gauntlet_wps"]
             changed = False
             if gwps is not None:
@@ -800,6 +911,8 @@ async def run_server(
                         sim.suction_strength[ci_i] = 0.0
                         if state.get("h_state") is not None:
                             state["h_state"][ci_i].zero_()
+                        if state.get("rew_tracker") is not None:
+                            state["rew_tracker"].reset_car(ci_i)
                         if gwps is not None:
                             state["gauntlet_idx"][ci_i] = 0
                             sim.car_goals[ci_i, :] = np.array(gwps[0].pos, dtype=np.float32)
@@ -812,7 +925,14 @@ async def run_server(
                 if (state["manual_pole_active"] and state["manual_pole_pos"] is not None)
                 else None
             )
-            return _pack_state(sim, sim.num_cars, mode_tag=state["active_mode"], display_goal=disp_goal)
+            return _pack_state(
+                sim,
+                sim.num_cars,
+                mode_tag=state["active_mode"],
+                display_goal=disp_goal,
+                selected_car=int(state.get("selected_car", 0)),
+                rew_tracker=state.get("rew_tracker"),
+            )
 
     async def sim_loop() -> None:
         while True:
@@ -864,6 +984,11 @@ async def run_server(
                             sim.quat[:, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)[None, :]
                 elif mtype == "reset":
                     reset_all_cars()
+                elif mtype == "select_car":
+                    sim = state["sim"]
+                    if sim is not None:
+                        idx = int(data.get("idx", 0))
+                        state["selected_car"] = max(0, min(idx, sim.num_cars - 1))
                 elif mtype == "set_pole" and state["active_mode"] in ("ai", "manual") and state["sim"] is not None:
                     pos_arr = data.get("pos", [])
                     if len(pos_arr) == 3:

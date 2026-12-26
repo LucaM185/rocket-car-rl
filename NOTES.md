@@ -268,3 +268,9 @@ All 8 levels (`level1_drive`..`level8_overtake`) have fixed separate `check_succ
     - **Strict Land-and-Park SR:** `6.6% →` **`19.1%`** (**`2.9×`**, `UP 0% → 5.9%`, `DOWN 0% → 18.6%`, `SUCTION 26.1% → 47.7%`, climbing steeply at `upd 120`!).
     - **Near-pole speed (`< 6 m`):** `8.1 →` **`4.8 m/s`** (`-40.7%`), **near-pole thrusters:** `0.284 →` **`0.201`** (`-29.2%`), **airborne `< 6 m`:** `95.7% →` **`81.8%`** (`-13.9%`).
     - **High-spin (`> 2 rad/s`):** `6.2% →` **`2.8%`** (`-54.8%`), **wall hits:** `2,398 →` **`1,398`** (`-41.7%`). Live 3D Playground auto-loaded `v6_land_and_park/best.pt`.
+- **`level11_vision_holes_v6_explore` (`1cb93a6`, `16m39s`, `11,913 sps`, `11.8M` steps / `180` upd, resumed from `v5_coordconv/best.pt`) + 3D Playground Reward Inspector:**
+  - Upgraded `level11_vision_holes`: `5×` stronger `w_look = 0.65`, `2×+` stronger `w_wall_hit = 4.5` / `w_crash = 20.0`, `4×` harsher `idle_stall = -2.20 * esc` (`speed < 3.5 m/s` before goal), frontier exploration bonus `r_explore = +1.2 * delta_max_z * (1 - wall_hit)`, and `--ent-coef 0.004`.
+  - **4-unseen-corridors zero-shot (`seeds 801..804`, `v5_coordconv` → `v6_explore`):**
+    - **Zero-shot SR:** `0.0% →` **`63.3%`** (`[57.8%, 65.6%, 67.2%, 62.5%]` — beats previous record `v4`'s `38.7%` by `+24.6%`!).
+    - **Nose-velocity alignment (`look_xz`):** `+0.23 →` **`+0.69`** (`3×`), **Speed:** `5.1 →` **`10.2 m/s`** (`2×`), **Wall hits:** `5,385 →` **`514`** (**`-90.5%`**, `10.5×` cleaner!).
+  - Added 3D Playground live reward overlays (`Rewards` toggle), car count buttons (`1 · 5 · 10 · 30 · 50 · All`), click-on-car tracking (`select_car`), and a live color-coded per-category reward breakdown table (`Category | Tick | Total`) computed directly from `LEVEL_SPECS[level]` in `live_server.py`.

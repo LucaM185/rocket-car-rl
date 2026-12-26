@@ -78,6 +78,12 @@ class RocketCarViewer {
   private cameraFramedLevel: string | null = null;
   private movePoleMode = false;
   private glassWalls = true;
+  private showRewardLabels = false;
+  private selectedCarIdx = 0;
+  private lastVisibleCount = 0;
+  private rewardLabelsLayer!: HTMLDivElement;
+  private rewardLabelEls: HTMLDivElement[] = [];
+  private elTelemetryTitle!: HTMLElement;
   private liveGoal: [number, number, number] = [0, 0.72, 18];
   private liveBounds: [number, number, number, number, number, number] = [-250, 250, -10, 40, -250, 250];
   private liveNumCars = 1;
@@ -254,7 +260,9 @@ class RocketCarViewer {
     const dbg = this.query.get("debug");
     if (dbg === "1") this.debugOpts.enabled = true;
     const cars = this.query.get("cars");
-    if (cars === "1" || cars === "50" || cars === "all") this.carCountMode = cars;
+    if (cars === "1" || cars === "5" || cars === "10" || cars === "30" || cars === "50" || cars === "all") {
+      this.carCountMode = cars;
+    }
     const play = this.query.get("play");
     if (play === "0") this.playing = false;
   }
@@ -289,8 +297,12 @@ class RocketCarViewer {
           </div>
           <div class="btn-group" id="cars-group">
             <button data-cars="1">1</button>
+            <button data-cars="5">5</button>
+            <button data-cars="10">10</button>
+            <button data-cars="30">30</button>
             <button data-cars="50">50</button>
             <button data-cars="all" class="active">All</button>
+            <button id="rewards-toggle" title="Toggle floating reward numbers above cars">Rewards</button>
             <button id="debug-toggle">Debug</button>
           </div>
           <div class="btn-group" style="flex-wrap:wrap;justify-content:flex-end;">
@@ -309,7 +321,7 @@ class RocketCarViewer {
 
         <div class="hud-panel hud-telemetry" id="telemetry-panel">
           <div class="tel-header">
-            <span>Telemetry (Car 0)</span>
+            <span id="telemetry-title">Telemetry (Car 0)</span>
           </div>
           <div class="overlay-toggles" id="overlay-toggles">
             <button data-ov="rays" class="active">Rays</button>
@@ -349,7 +361,11 @@ class RocketCarViewer {
     this.elScrub = this.hudRoot.querySelector("#scrub")!;
     this.elFrameReadout = this.hudRoot.querySelector("#frame-readout")!;
     this.elTelemetryPanel = this.hudRoot.querySelector("#telemetry-panel")!;
+    this.elTelemetryTitle = this.hudRoot.querySelector("#telemetry-title")!;
     this.elTelemetryBody = this.hudRoot.querySelector("#telemetry-body")!;
+    this.rewardLabelsLayer = document.createElement("div");
+    this.rewardLabelsLayer.className = "reward-labels-layer hidden";
+    this.container.appendChild(this.rewardLabelsLayer);
     this.elFlightBtn = this.hudRoot.querySelector("#flight-btn")!;
     this.elFlightStatus = this.hudRoot.querySelector("#flight-status")!;
     this.elTrainUiBtn = this.hudRoot.querySelector("#train-ui-btn")!;
@@ -404,6 +420,13 @@ class RocketCarViewer {
         this.hudRoot.querySelectorAll("#cars-group button[data-cars]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
       });
+    });
+
+    const rewBtn = this.hudRoot.querySelector<HTMLButtonElement>("#rewards-toggle")!;
+    rewBtn.addEventListener("click", () => {
+      this.showRewardLabels = !this.showRewardLabels;
+      rewBtn.classList.toggle("active", this.showRewardLabels);
+      this.rewardLabelsLayer.classList.toggle("hidden", !this.showRewardLabels);
     });
 
     const dbgBtn = this.hudRoot.querySelector<HTMLButtonElement>("#debug-toggle")!;
@@ -515,11 +538,47 @@ class RocketCarViewer {
       downX = e.clientX;
       downY = e.clientY;
     });
+    const pickCarAtPointer = (clientX: number, clientY: number): number => {
+      const count = this.lastVisibleCount;
+      if (count <= 0) return -1;
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      this.pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+      const ray = this.raycaster.ray;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < count; i++) {
+        const c = this.carStates[i];
+        if (!c) continue;
+        this.tmpCarPos.set(c.pos[0], c.pos[1] + 0.35, c.pos[2]);
+        const dSq = ray.distanceSqToPoint(this.tmpCarPos);
+        if (dSq <= 2.3 * 2.3) {
+          const camDist = this.camera.position.distanceTo(this.tmpCarPos);
+          if (camDist < bestDist) {
+            bestDist = camDist;
+            bestIdx = i;
+          }
+        }
+      }
+      return bestIdx;
+    };
+
     this.renderer.domElement.addEventListener("pointerup", (e) => {
-      if (!this.movePoleMode && !e.shiftKey) return;
       if (e.button !== 0) return;
       // Ignore camera orbit drags
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+
+      // 1. Clicking directly on a car selects & tracks it (unless Shift-clicking to force pole placement)
+      if (!e.shiftKey) {
+        const hitCar = pickCarAtPointer(e.clientX, e.clientY);
+        if (hitCar >= 0) {
+          this.selectTrackedCar(hitCar, true);
+          return;
+        }
+      }
+
+      if (!this.movePoleMode && !e.shiftKey) return;
       if (!this.manualFlightMode) {
         this.toggleManualFlight();
       }
@@ -826,12 +885,72 @@ class RocketCarViewer {
     this.controls.update();
   }
 
-  private getActiveCarCount(): number {
-    if (!this.replay) return 0;
-    const total = this.replay.header.num_cars;
-    if (this.carCountMode === "1") return 1;
-    if (this.carCountMode === "50") return Math.min(50, total);
-    return total;
+  private getActiveCarCount(totalOverride?: number): number {
+    const total = totalOverride ?? (this.replay ? this.replay.header.num_cars : 0);
+    if (this.carCountMode === "all") return total;
+    const n = parseInt(this.carCountMode, 10);
+    return Number.isFinite(n) && n > 0 ? Math.min(n, total) : total;
+  }
+
+  private selectTrackedCar(idx: number, followCam: boolean = true): void {
+    this.selectedCarIdx = Math.max(0, idx);
+    if (this.manualFlightMode) {
+      this.manualFlight.sendSelectCar(this.selectedCarIdx);
+    }
+    if (!this.debugOpts.enabled) {
+      this.debugOpts.enabled = true;
+      this.hudRoot.querySelector("#debug-toggle")?.classList.add("active");
+      this.elTelemetryPanel.classList.remove("hidden");
+    }
+    if (followCam) {
+      this.cameraMode = "follow";
+      this.hudRoot.querySelectorAll("#cam-group button").forEach((b) => b.classList.remove("active"));
+      this.hudRoot.querySelector('#cam-group button[data-cam="follow"]')?.classList.add("active");
+    }
+    this.elTelemetryTitle.textContent = `Telemetry (Car #${this.selectedCarIdx} · Tracked)`;
+  }
+
+  private updateRewardLabels(count: number): void {
+    if (!this.showRewardLabels) return;
+    while (this.rewardLabelEls.length < count) {
+      const el = document.createElement("div");
+      el.className = "rew-badge";
+      const ci = this.rewardLabelEls.length;
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.selectTrackedCar(ci, true);
+      });
+      this.rewardLabelsLayer.appendChild(el);
+      this.rewardLabelEls.push(el);
+    }
+    const w = this.renderer.domElement.clientWidth;
+    const h = this.renderer.domElement.clientHeight;
+    for (let i = 0; i < this.rewardLabelEls.length; i++) {
+      const el = this.rewardLabelEls[i];
+      if (i >= count || !this.carStates[i]) {
+        el.style.display = "none";
+        continue;
+      }
+      const c = this.carStates[i];
+      this.tmpVec.set(c.pos[0], c.pos[1] + 1.55, c.pos[2]).project(this.camera);
+      if (this.tmpVec.z < -1 || this.tmpVec.z > 1) {
+        el.style.display = "none";
+        continue;
+      }
+      const sx = (this.tmpVec.x * 0.5 + 0.5) * w;
+      const sy = (-this.tmpVec.y * 0.5 + 0.5) * h;
+      if (sx < -40 || sx > w + 40 || sy < -30 || sy > h + 30) {
+        el.style.display = "none";
+        continue;
+      }
+      const val = c.cumReward !== undefined ? c.cumReward : c.reward;
+      const tick = c.reward;
+      const isSel = i === this.selectedCarIdx;
+      el.style.display = "block";
+      el.style.transform = `translate3d(${sx.toFixed(0)}px, ${sy.toFixed(0)}px, 0) translate(-50%, -100%)`;
+      el.className = `rew-badge ${tick > 0.05 ? "pos" : tick < -0.05 ? "neg" : "neu"}${isSel ? " sel" : ""}`;
+      el.textContent = `#${i} ${val >= 0 ? "+" : ""}${val.toFixed(1)} (${tick >= 0 ? "+" : ""}${tick.toFixed(2)})`;
+    }
   }
 
   private syncFrameUI(): void {
@@ -904,7 +1023,7 @@ class RocketCarViewer {
       const peek = this.manualFlight.getSnapshot();
       if (peek) {
         const liveMax = peek.cars.length > 0 ? peek.cars.length : 1;
-        const limit = this.carCountMode === "1" ? 1 : this.carCountMode === "50" ? Math.min(50, liveMax) : liveMax;
+        const limit = this.getActiveCarCount(liveMax);
         count = Math.min(limit, this.carStates.length);
         const snap = this.manualFlight.sampleInterpolatedCars(this.carStates, count, performance.now()) ?? peek;
         dbgFrame = snap.debug;
@@ -925,12 +1044,17 @@ class RocketCarViewer {
       dbgFrame = this.replay.header.debug_car0[Math.floor(this.frameFloat)];
     }
 
-    const focusCar = count > 0 ? this.carStates[0] : null;
+    this.lastVisibleCount = count;
+    if (this.selectedCarIdx >= count && count > 0) {
+      this.selectedCarIdx = 0;
+    }
+    const focusCar = count > 0 ? (this.carStates[this.selectedCarIdx] ?? this.carStates[0]) : null;
     this.updateCamera(focusCar, this.simClock);
 
     this.carFleet.update(this.carStates, count, this.camera.position);
     this.thrusters.update(this.carStates, count, this.simClock);
     this.suction.update(this.carStates, count, this.simClock);
+    this.updateRewardLabels(count);
 
     if (this.debuggerOverlay) {
       const activeGoal = this.manualFlightMode ? this.liveGoal : this.replay.header.world.goal;
@@ -942,6 +1066,7 @@ class RocketCarViewer {
       // Throttle telemetry DOM updates to ~10 Hz (eliminates 50k DOM mutations/sec lag!)
       if (nowMs - this.lastTelemetryTime >= 100) {
         this.lastTelemetryTime = nowMs;
+        this.elTelemetryTitle.textContent = `Telemetry (Car #${this.selectedCarIdx})`;
         this.elTelemetryBody.innerHTML = formatTelemetryHTML(focusCar, dbgFrame);
         drawLidarCanvases(this.elTelemetryBody, dbgFrame);
       }

@@ -216,20 +216,55 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
 
   const actStr = dbg ? dbg.action.map((a) => a.toFixed(2)).join(" ") : "—";
   const terms = dbg?.terms ? Object.entries(dbg.terms) : [];
+  const cumTerms = dbg?.cumTerms ?? {};
+  // Sort categories by largest magnitude (either cumulative or tick) so the biggest drivers are on top
+  terms.sort((a, b) => {
+    const ma = Math.max(Math.abs(a[1]) * 10, Math.abs(cumTerms[a[0]] ?? 0));
+    const mb = Math.max(Math.abs(b[1]) * 10, Math.abs(cumTerms[b[0]] ?? 0));
+    return mb - ma;
+  });
+  const maxAbsCum = Math.max(1.0, ...terms.map(([k]) => Math.abs(cumTerms[k] ?? 0)));
+  const maxAbsTick = Math.max(0.25, ...terms.map(([, v]) => Math.abs(v)));
+  const colorForVal = (v: number): string => {
+    if (v > 0.005) return "#4ade80"; // green
+    if (v < -0.005) return "#f87171"; // red
+    return "#94a3b8"; // neutral
+  };
   const termsHtml =
     terms.length > 0
-      ? terms.map(([k, v]) => `<div class="term"><span>${k}</span><span>${v.toFixed(3)}</span></div>`).join("")
+      ? `<table class="rew-table">
+          <thead><tr><th>Category</th><th class="num">Tick</th><th class="num">Total</th></tr></thead>
+          <tbody>
+            ${terms
+              .map(([k, v]) => {
+                const cv = cumTerms[k];
+                const tCol = colorForVal(v);
+                const cCol = cv !== undefined ? colorForVal(cv) : "#94a3b8";
+                const barPct = Math.min(100, Math.round(((cv !== undefined ? Math.abs(cv) / maxAbsCum : Math.abs(v) / maxAbsTick) * 100)));
+                const barBg = (cv !== undefined ? cv : v) >= 0 ? "rgba(74,222,128,0.22)" : "rgba(248,113,113,0.22)";
+                return `<tr style="background:linear-gradient(90deg, ${barBg} ${barPct}%, transparent ${barPct}%);">
+                  <td>${k}</td>
+                  <td class="num" style="color:${tCol};">${v >= 0 ? "+" : ""}${v.toFixed(2)}</td>
+                  <td class="num" style="color:${cCol};font-weight:600;">${cv !== undefined ? `${cv >= 0 ? "+" : ""}${cv.toFixed(1)}` : "—"}</td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>`
       : `<div class="term muted"><span>no per-term breakdown</span><span></span></div>`;
 
   const hasLidar = Boolean(dbg?.lidar && dbg.lidar.length >= 256);
   const hasPeri = Boolean(dbg?.peri_lidar && dbg.peri_lidar.length >= 576);
+  const tickCol = colorForVal(car.reward);
+  const cumVal = dbg?.cumRew ?? car.cumReward;
+  const cumCol = cumVal !== undefined ? colorForVal(cumVal) : "#e2e8f0";
 
   return `
     <div class="tel-grid">
       <div class="tel-kv"><label>Speed</label><b>${car.speed.toFixed(1)} m/s</b></div>
       <div class="tel-kv"><label>Suction</label><b>${Math.round(car.suctionStrength * 100)}%</b></div>
-      <div class="tel-kv"><label>Reward</label><b>${car.reward.toFixed(4)}</b></div>
-      <div class="tel-kv"><label>Normal</label><b>${car.suctionNormal.map((x) => x.toFixed(2)).join(", ")}</b></div>
+      <div class="tel-kv"><label>Tick Rew</label><b style="color:${tickCol};">${car.reward >= 0 ? "+" : ""}${car.reward.toFixed(3)}</b></div>
+      <div class="tel-kv"><label>Total Rew</label><b style="color:${cumCol};">${cumVal !== undefined ? `${cumVal >= 0 ? "+" : ""}${cumVal.toFixed(1)}` : "—"}</b></div>
     </div>
     <div class="tel-section"><label>Wheel Contact</label><div class="wc-row">${wcDots}</div></div>
     <div class="tel-section"><label>Hull Collision (excl. wheels)</label><div class="wc-row hc-row">${hcDots}</div></div>
@@ -237,7 +272,7 @@ export function formatTelemetryHTML(car: CarState, dbg: DebugFrame | undefined):
     ${hasPeri ? `<div class="tel-section"><label>Peripheral 360° 48×12 (~1/3 res, 40m)</label><canvas id="cv-peri" width="48" height="12" style="width:100%;height:54px;image-rendering:pixelated;border-radius:4px;border:1px solid rgba(255,255,255,0.12);background:#0a0e16;"></canvas></div>` : ""}
     <div class="tel-section"><label>Thrusters</label>${thrBars}</div>
     <div class="tel-section"><label>Action [9]</label><code class="act-code">${actStr}</code></div>
-    <div class="tel-section"><label>Reward Terms</label>${termsHtml}</div>
+    <div class="tel-section"><label>Reward Breakdown</label>${termsHtml}</div>
   `;
 }
 
