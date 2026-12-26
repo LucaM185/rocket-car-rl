@@ -56,6 +56,7 @@ export interface TrainStatusPacket {
 export interface LiveInitPacket {
   mode: "ai" | "manual";
   level: string;
+  checkpoint?: string;
   num_cars: number;
   world: WorldData;
   obs_ray_dirs: [number, number, number][];
@@ -215,6 +216,7 @@ export class ManualFlightClient {
             this.onInit?.({
               mode: this.mode,
               level: this.levelName,
+              checkpoint: (msg as { checkpoint?: string }).checkpoint,
               num_cars: msg.num_cars ?? 1,
               world: msg.world,
               obs_ray_dirs: msg.obs_ray_dirs ?? [],

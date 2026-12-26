@@ -91,11 +91,30 @@ def _list_checkpoints() -> list[dict[str, Any]]:
                 "_mtime": p.stat().st_mtime,
             }
         )
-    # Sort by highest eval_sr first (preferring best.pt over final.pt on ties), then newest
-    out.sort(key=lambda x: (x["eval_sr"], 1 if x["name"] == "best.pt" else 0, x["_mtime"]), reverse=True)
+    # Sort by NEWEST run first (grouping best.pt above final.pt within the same 60s window), then eval_sr
+    out.sort(key=lambda x: (int(x["_mtime"] // 60), 1 if x["name"] == "best.pt" else 0, x["eval_sr"]), reverse=True)
+    if out:
+        out[0]["label"] = f"[Latest] {out[0]['label']}"
     for item in out:
         item.pop("_mtime", None)
     return out
+
+
+def _find_latest_checkpoint(level_name: str | None = None) -> str | None:
+    ckpts = _list_checkpoints()
+    if not ckpts:
+        return None
+    if level_name:
+        for c in ckpts:
+            if c["run"].startswith(level_name) and c["name"] == "best.pt":
+                return c["path"]
+        for c in ckpts:
+            if c["run"].startswith(level_name):
+                return c["path"]
+    for c in ckpts:
+        if c["name"] == "best.pt":
+            return c["path"]
+    return ckpts[0]["path"]
 
 
 def _build_catalog() -> dict[str, Any]:
@@ -160,7 +179,14 @@ def _pack_state(
     }
 
 
-def _make_init_packet(sim: RocketCarSim, mode: str, level_name: str, show_n: int, bounds: list[float]) -> dict[str, Any]:
+def _make_init_packet(
+    sim: RocketCarSim,
+    mode: str,
+    level_name: str,
+    show_n: int,
+    bounds: list[float],
+    checkpoint_path: str = "",
+) -> dict[str, Any]:
     waypoints: list[dict[str, Any]] = []
     if level_name == "level10_gauntlet":
         from .levels import _get_gauntlet_course
@@ -170,6 +196,7 @@ def _make_init_packet(sim: RocketCarSim, mode: str, level_name: str, show_n: int
         "type": "init",
         "mode": mode,
         "level": level_name,
+        "checkpoint": checkpoint_path,
         "num_cars": show_n,
         "world": serialize_world(sim),
         "waypoints": waypoints,
@@ -223,8 +250,14 @@ async def run_server(
     init_model = None
     init_obs_norm = None
     init_level = level
+    init_ckpt_path = ""
+    if checkpoint == "auto" or (checkpoint is None and level is None):
+        auto_ckpt = _find_latest_checkpoint(level)
+        if auto_ckpt:
+            checkpoint = auto_ckpt
     if checkpoint:
         ckpt_path = Path(checkpoint)
+        init_ckpt_path = str(ckpt_path)
         init_model, init_obs_norm, ckpt_cfg, _ = load_checkpoint(ckpt_path, torch.device("cpu"))
         init_model.eval()
         if init_level is None:
@@ -273,6 +306,7 @@ async def run_server(
     state: dict[str, Any] = {
         "active_mode": "ai" if init_model is not None else "manual",  # ai | manual | train | transition
         "level": init_level or ("level10_gauntlet" if arena == "standard" else "level1_drive"),
+        "checkpoint": init_ckpt_path,
         "model": init_model,
         "obs_norm": init_obs_norm,
         "sim_cars": default_sim_cars,
@@ -332,7 +366,14 @@ async def run_server(
             sim.car_goals[:, :] = pole[None, :]
         sim.sync_pole_obs()
 
-    def setup_sim(lvl: str, n_cars: int, model_obj: Any, obs_norm_obj: Any, broadcast_init: bool = True) -> None:
+    def setup_sim(
+        lvl: str,
+        n_cars: int,
+        model_obj: Any,
+        obs_norm_obj: Any,
+        broadcast_init: bool = True,
+        checkpoint_path: str = "",
+    ) -> None:
         with _NUMBA_LOCK:
             if lvl in LEVEL_SPECS:
                 world, cfg = LEVEL_SPECS[lvl].build_world(0.0)
@@ -357,8 +398,9 @@ async def run_server(
                 pt, _ = sample_proc_arena_target(islands, sim.pos[0], rng, suction_spots=None)
                 sim.car_goals[:, :] = pt[None, :]
                 sim.sync_pole_obs()
-            init_pkt = _make_init_packet(sim, "ai" if model_obj is not None else "manual", lvl, n_cars, bounds)
+            init_pkt = _make_init_packet(sim, "ai" if model_obj is not None else "manual", lvl, n_cars, bounds, checkpoint_path=checkpoint_path)
         state["level"] = lvl
+        state["checkpoint"] = checkpoint_path
         state["sim_cars"] = n_cars
         state["model"] = model_obj
         state["obs_norm"] = obs_norm_obj
@@ -666,7 +708,7 @@ async def run_server(
         th.start()
 
     # Initialize the single shared 50-car simulation immediately
-    setup_sim(state["level"], default_sim_cars, init_model, init_obs_norm, broadcast_init=False)
+    setup_sim(state["level"], default_sim_cars, init_model, init_obs_norm, broadcast_init=False, checkpoint_path=init_ckpt_path)
 
     # Single shared background simulation loop (offloads CPU work to thread so WS event loop never stalls!)
     def _step_and_pack() -> dict[str, Any] | None:
@@ -920,16 +962,18 @@ async def run_server(
                     stop_training_sync()
                     state["train_state"] = "idle"
                     lvl = str(data.get("level", state["level"]))
-                    ckpt = data.get("checkpoint") or ""
+                    ckpt = str(data.get("checkpoint") or "")
+                    if ckpt == "auto":
+                        ckpt = _find_latest_checkpoint(lvl) or ""
                     n_c = max(1, min(100, int(data.get("num_cars", 50))))
                     if ckpt:
                         m, on, ck_cfg, _ = load_checkpoint(Path(ckpt), torch.device("cpu"))
                         m.eval()
                         if not data.get("level"):
                             lvl = ck_cfg.level
-                        setup_sim(lvl, n_c, m, on, broadcast_init=True)
+                        setup_sim(lvl, n_c, m, on, broadcast_init=True, checkpoint_path=ckpt)
                     else:
-                        setup_sim(lvl, n_c, None, None, broadcast_init=True)
+                        setup_sim(lvl, n_c, None, None, broadcast_init=True, checkpoint_path="")
                     publish_train_status({"type": "train_status", "state": "idle", "level": lvl, "history": state["train_history"], "catalog": _build_catalog()})
                 elif mtype == "list_catalog":
                     send_one(q, {"type": "catalog", "catalog": _build_catalog()})

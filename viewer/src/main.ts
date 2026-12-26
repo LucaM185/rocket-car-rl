@@ -599,7 +599,7 @@ class RocketCarViewer {
     this.scene.add(this.carFleet.group, this.thrusters.group, this.suction.group, this.debuggerOverlay.group);
 
     if (pkt.catalog) {
-      this.updateLiveCatalog(pkt.catalog, pkt.level);
+      this.updateLiveCatalog(pkt.catalog, pkt.level, pkt.checkpoint);
     } else if (this.elLiveLevelSelect && pkt.level) {
       this.elLiveLevelSelect.value = pkt.level;
     }
@@ -654,9 +654,9 @@ class RocketCarViewer {
     this.updateFlightUI();
   }
 
-  private updateLiveCatalog(cat: ServerCatalog, activeLevel?: string): void {
+  private updateLiveCatalog(cat: ServerCatalog, activeLevel?: string, activeCheckpoint?: string): void {
     this.liveCatalog = cat;
-    const curLvl = activeLevel || this.elLiveLevelSelect.value || this.manualFlight.levelName || "level12_proc_arena";
+    const curLvl = activeLevel || this.elLiveLevelSelect.value || this.manualFlight.levelName || "level15_omni_proc";
     const levelNames = Object.keys(cat.levels || {});
     if (levelNames.length > 0) {
       this.elLiveLevelSelect.innerHTML = levelNames
@@ -666,13 +666,14 @@ class RocketCarViewer {
         this.elLiveLevelSelect.value = curLvl;
       }
     }
-    const prevCkpt = this.elLiveCkptSelect.value;
+    const prevCkpt = activeCheckpoint !== undefined ? activeCheckpoint : this.elLiveCkptSelect.value;
     const ckpts = cat.checkpoints || [];
     this.elLiveCkptSelect.innerHTML = [
+      `<option value="auto">Auto (Latest Model)</option>`,
       `<option value="">Manual Flight (Keyboard / Gamepad)</option>`,
       ...ckpts.map((c) => `<option value="${c.path}">${c.label}</option>`),
     ].join("");
-    if (prevCkpt && ckpts.some((c) => c.path === prevCkpt)) {
+    if (prevCkpt && (prevCkpt === "auto" || ckpts.some((c) => c.path === prevCkpt))) {
       this.elLiveCkptSelect.value = prevCkpt;
     } else {
       this.selectBestCheckpointForLevel(this.elLiveLevelSelect.value);
@@ -682,6 +683,7 @@ class RocketCarViewer {
   private selectBestCheckpointForLevel(levelName: string): void {
     if (!this.liveCatalog) return;
     const ckpts = this.liveCatalog.checkpoints || [];
+    // Checkpoints are sorted newest-first: pick latest matching best.pt, or overall latest model!
     const match =
       ckpts.find((c) => c.run.startsWith(levelName) && c.name === "best.pt") ||
       ckpts.find((c) => c.run.startsWith(levelName)) ||
