@@ -22,6 +22,8 @@ def main() -> None:
     p.add_argument("--time-budget", type=float, default=3600.0)
     p.add_argument("--model", type=str, default="gemma4:e2b")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--numba-threads", type=int, default=8)
+    p.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to fine-tune each candidate from")
     p.add_argument("--out-dir", type=str, default=None)
     args = p.parse_args()
 
@@ -39,6 +41,8 @@ def main() -> None:
         time_budget_s=args.time_budget,
         model=args.model,
         seed=args.seed,
+        numba_threads=args.numba_threads,
+        resume_from=args.resume,
     )
     res = run_tuning(cfg, out_dir=out_dir)
     print(f"\n[Tune] {res['verdict']} | Gemma={res['gemma_best_sr']*100:.1f}% vs Random={res['random_best_sr']*100:.1f}%")

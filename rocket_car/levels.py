@@ -1923,8 +1923,16 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * esc
         - 0.60 * idle_stall.astype(np.float32) * esc
     )
-    # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
+    # Penalty for needlessly orbiting/flying/hovering around the target instead of landing & stopping cleanly!
+    near_t = np.clip((10.0 - dist) / 6.0, 0.0, 1.0).astype(np.float32) * non_suc * (~finished).astype(np.float32)
+    v_rad = np.sum(vel * dir_g, axis=1).astype(np.float32)
+    v_tan = np.sqrt(np.maximum(0.0, speed * speed - v_rad * v_rad)).astype(np.float32)
+    airborne = (np.sum(env.sim.wheel_contact, axis=1) < 0.5).astype(np.float32)
+    at_target_alt = (vert_err < 1.6).astype(np.float32)
     thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
+    r_orbit = -wt.get("w_orbit", 0.22) * np.maximum(0.0, v_tan - 1.2) * near_t * (1.0 - wall_hit)
+    r_hover = (-wt.get("w_hover", 0.75) * airborne * at_target_alt - 0.55 * thr_mean_sq * at_target_alt - 0.10 * np.maximum(0.0, speed - 3.0) * (dist < 4.5).astype(np.float32)) * near_t
+    # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
     r_fuel = -wt.get("w_fuel", 0.12) * thr_mean_sq
     # Distance-normalized effective speed (m/s) — stronger reward for fast completion!
     elapsed_s = np.maximum(env.state.sim_time, 0.5)
@@ -1938,7 +1946,7 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     r_time = np.full_like(dist, -wt["w_time"])
     r_ctrl = -wt["w_ctrl"] * np.mean(actions * actions, axis=1).astype(np.float32)
 
-    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_look + r_spin + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
+    rew = r_prog + r_vert + r_lift + r_suction + r_vert_park + r_speed + r_look + r_spin + r_orbit + r_hover + r_wall + r_crash + r_scrape + r_flip + r_stuck + r_fuel + r_succ + r_fall + r_time + r_ctrl
     terms = {
         "progress": r_prog,
         "vert": r_vert,
@@ -1948,6 +1956,8 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         "speed": r_speed,
         "look_xz": r_look,
         "spin_pen": r_spin,
+        "orbit_pen": r_orbit,
+        "hover_pen": r_hover,
         "fuel_pen": r_fuel,
         "wall_pen": r_wall,
         "crash_pen": r_crash,
@@ -2675,6 +2685,9 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_vert": WeightBound(0.5, 8.0, 3.5, "Potential-based vertical altitude delta reward (UP & DOWN)"),
             "w_speed": WeightBound(0.0, 1.0, 0.45, "Strong approach-speed reward toward target"),
             "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ dot-product reward for looking in direction of movement"),
+            "w_spin": WeightBound(0.0, 1.0, 0.22, "Quadratic anti-spin/donut damping penalty on excessive angular velocity"),
+            "w_orbit": WeightBound(0.0, 1.0, 0.22, "Penalty for needlessly orbiting sideways around the target"),
+            "w_hover": WeightBound(0.0, 2.0, 0.75, "Penalty for needlessly hovering/burning rockets near the target instead of landing"),
             "w_suction": WeightBound(0.0, 5.0, 1.8, "Suction engagement reward on random wall/ceiling suction exercises"),
             "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty (encourages wheels & suction over constant rockets)"),
             "w_stage": WeightBound(10.0, 100.0, 50.0, "Unused in 1-step mode (kept for compat)"),
@@ -2739,6 +2752,9 @@ LEVEL_SPECS: dict[str, LevelSpec] = {
             "w_vert": WeightBound(1.0, 10.0, 4.0, "Strong vertical delta reward (UP & DOWN)"),
             "w_speed": WeightBound(0.0, 1.0, 0.45, "Strong approach-speed reward"),
             "w_look": WeightBound(0.0, 0.5, 0.12, "2D XZ look-where-you-move alignment"),
+            "w_spin": WeightBound(0.0, 1.0, 0.22, "Quadratic anti-spin/donut damping penalty on excessive angular velocity"),
+            "w_orbit": WeightBound(0.0, 1.0, 0.22, "Penalty for needlessly orbiting sideways around the target"),
+            "w_hover": WeightBound(0.0, 2.0, 0.75, "Penalty for needlessly hovering/burning rockets near the target instead of landing"),
             "w_suction": WeightBound(0.5, 8.0, 3.0, "Suction engagement reward on wall/ceiling exercises"),
             "w_fuel": WeightBound(0.0, 0.5, 0.12, "Thruster fuel-efficiency penalty"),
             "w_wall_hit": WeightBound(0.0, 10.0, 2.0, "Strong obstacle collision penalty"),

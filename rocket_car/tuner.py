@@ -124,6 +124,7 @@ class LLMBackend(ABC):
         prompts: list[str],
         concurrency: int = 16,
         image_b64: str | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> list[str]: ...
 
     def unload(self) -> None:
@@ -143,12 +144,12 @@ class OllamaBackend(LLMBackend):
     def name(self) -> str:
         return f"ollama:{self.model}"
 
-    def _one(self, prompt: str, image_b64: str | None = None) -> str:
+    def _one(self, prompt: str, image_b64: str | None = None, json_schema: dict[str, Any] | None = None) -> str:
         body: dict[str, Any] = {
             "model": self.model,
             "prompt": prompt,
             "stream": False,
-            "format": "json",
+            "format": json_schema if json_schema is not None else "json",
             "think": False,
             "options": {"temperature": 0.9, "num_predict": 480, "num_ctx": 2048},
             "keep_alive": "2m",
@@ -169,14 +170,20 @@ class OllamaBackend(LLMBackend):
         except Exception:
             if image_b64:
                 # Fallback to text-only if a swapped backend/model doesn't support images
-                return self._one(prompt, image_b64=None)
+                return self._one(prompt, image_b64=None, json_schema=json_schema)
             raise
 
-    def propose_batch(self, prompts: list[str], concurrency: int = 16, image_b64: str | None = None) -> list[str]:
+    def propose_batch(
+        self,
+        prompts: list[str],
+        concurrency: int = 16,
+        image_b64: str | None = None,
+        json_schema: dict[str, Any] | None = None,
+    ) -> list[str]:
         results = [""] * len(prompts)
         workers = max(1, min(concurrency, len(prompts)))
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            fut_map = {ex.submit(self._one, p, image_b64): i for i, p in enumerate(prompts)}
+            fut_map = {ex.submit(self._one, p, image_b64, json_schema): i for i, p in enumerate(prompts)}
             for fut in as_completed(fut_map):
                 idx = fut_map[fut]
                 try:
@@ -201,6 +208,17 @@ class OllamaBackend(LLMBackend):
             pass
 
 
+def build_weights_json_schema(bounds: dict[str, WeightBound]) -> dict[str, Any]:
+    """Build an Ollama structured-output JSON schema guaranteeing every weight key is emitted."""
+    props: dict[str, Any] = {k: {"type": "number"} for k in bounds.keys()}
+    props["reason"] = {"type": "string"}
+    return {
+        "type": "object",
+        "properties": props,
+        "required": list(bounds.keys()) + ["reason"],
+    }
+
+
 def sample_random_weights(bounds: dict[str, WeightBound], rng: np.random.Generator) -> dict[str, float]:
     return {k: round(float(rng.uniform(b.low, b.high)), 5) for k, b in bounds.items()}
 
@@ -212,6 +230,7 @@ def build_prompt(
     last_clusters: list[dict[str, Any]],
     variant_idx: int,
     has_image: bool = False,
+    style_goal: str = "",
 ) -> str:
     bound_desc = ", ".join(f'"{k}": [{b.low}, {b.high}]' for k, b in bounds.items())
     hist_lines = []
@@ -224,17 +243,19 @@ def build_prompt(
     vis_note = (
         "An outcome map image is attached (Top-Down + Side Elevation): "
         "green=success, amber=stuck/stopped, red=fell/inverted, white=waypoints. "
-        "Study visually WHERE cars get stuck, fall, or stop!\n"
+        "Study visually WHERE cars get stuck, fall, orbit, or stop!\n"
         if has_image
         else ""
     )
+    style_note = f"Behaviour & path quality goal: {style_goal}\n" if style_goal else ""
     return (
         f"Tune numeric PPO reward weights ONLY (no code). Objective: {objective_text}\n"
+        f"{style_note}"
         f"{vis_note}"
         f"Allowed bounds JSON: {{{bound_desc}}}\n"
         f"Best past attempts:\n{hist_txt}\n"
         f"Recent outcome clusters: {clus_txt}\n"
-        f"Propose distinct candidate #{variant_idx} to improve true evaluation success rate. "
+        f"Propose distinct candidate #{variant_idx} to improve BOTH true evaluation success rate AND clean, smooth, human-like paths (no spinning, no orbiting/hovering near target, minimal wasted thrust, clean obstacle clearance). "
         f'Reply with ONLY a single JSON object containing exact weight keys (float values) and optionally "reason" (<=18 words describing what you saw & changed).'
     )
 
@@ -253,9 +274,15 @@ class TuneConfig:
     time_budget_s: float = 3600.0
     seed: int = 42
     model: str = "gemma4:e2b"
-    numba_threads: int = 4
+    numba_threads: int = 8
     torch_threads: int = 2
     device: str = "auto"
+    resume_from: str | None = None
+    style_goal: str = (
+        "Make the path and behaviour look smooth, decisive, and human-like: face forward along the motion "
+        "direction, avoid spinning/donuts, avoid needlessly orbiting or hovering around the target, cut "
+        "thrusters to land cleanly on wheels, evade walls instead of wedging, and use suction cleanly."
+    )
 
 
 def _run_successive_halving(
@@ -300,6 +327,7 @@ def _run_successive_halving(
                     reward_weights=w,
                     verbose=False,
                     record_replays=(stage_idx == len(stages) - 1),
+                    resume_from=Path(cfg.resume_from) if cfg.resume_from else None,
                 )
                 sr = float(summary["best_eval_sr"])
                 mean_ret = float(summary.get("history", [{}])[-1].get("mean_return", 0.0)) if summary.get("history") else 0.0
@@ -400,7 +428,10 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
         img_b64 = encode_png_base64(last_image_path) if last_image_path and last_image_path.exists() else None
         # 1. Propose candidates concurrently from local multimodal LLM (sees outcome_map.png!), then UNLOAD
         prompts = [
-            build_prompt(spec.objective_text, bounds, gemma_best_attempts, last_clusters, i, has_image=bool(img_b64))
+            build_prompt(
+                spec.objective_text, bounds, gemma_best_attempts, last_clusters, i,
+                has_image=bool(img_b64), style_goal=cfg.style_goal,
+            )
             for i in range(cfg.candidates_per_round)
         ]
         print(
@@ -408,7 +439,8 @@ def run_tuning(cfg: TuneConfig, out_dir: Path, backend: LLMBackend | None = None
             f"(vision={'ON' if img_b64 else 'off'}, concurrency={cfg.concurrency})..."
         )
         t_llm = time.perf_counter()
-        raw_responses = backend.propose_batch(prompts, concurrency=cfg.concurrency, image_b64=img_b64)
+        schema = build_weights_json_schema(bounds)
+        raw_responses = backend.propose_batch(prompts, concurrency=cfg.concurrency, image_b64=img_b64, json_schema=schema)
         llm_s = time.perf_counter() - t_llm
         backend.unload()
         print(f"[Tune] LLM batch done in {llm_s:.1f}s (model unloaded).")
