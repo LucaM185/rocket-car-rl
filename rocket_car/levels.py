@@ -1878,18 +1878,25 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     env.state.crashed_ever |= ((wall_hit > 0.5) | (roof_hit > 0.5)) & (~is_suc_ex)
 
     # Single-target 1-step exercise:
-    # - Normal targets: succeed immediately on reaching goal_radius
-    # - Suction exercises (wall face / bridge ceiling): MUST engage suction (suc >= 0.25) at the target!
+    # - Normal targets: MUST land upright on wheels (>=2), slow down (<3.0 m/s), and hold at the pole for 12 ticks (0.4s)!
+    # - Suction exercises (wall face / bridge ceiling): MUST engage suction (suc >= 0.25) and hold for 10 ticks!
+    wheels_on = np.sum(env.sim.wheel_contact, axis=1)
     in_zone = dist <= env.config.goal_radius
-    reached = np.where(is_suc_ex, in_zone & (suc >= 0.25), in_zone)
-    finished = reached & (~fell_mask) & (~belly_fail)
+    at_pole_norm = in_zone & (up_y > 0.80) & (wheels_on >= 2) & (speed < 3.0)
+    at_pole_suc = in_zone & (suc >= 0.25)
+    at_pole = np.where(is_suc_ex, at_pole_suc, at_pole_norm)
+    env.state.pole_hold_steps = np.where(at_pole, env.state.pole_hold_steps + 1, 0)
+    req_hold = np.where(is_suc_ex, 10, 12)
+    finished = (env.state.pole_hold_steps >= req_hold) & (~fell_mask) & (~belly_fail)
     env.state.wp_idx = np.where(finished, 1, env.state.wp_idx)
     env.state.max_wp_idx = np.maximum(env.state.max_wp_idx, env.state.wp_idx)
 
+    # Never penalize slowing down/stopping when ALREADY near the pole (dist <= 4.5 m)!
+    far_from_pole = dist > 4.5
     total_thrust = np.abs(actions[:, 0]) + np.sum(env.sim.thruster_level, axis=1)
     accel_mag = np.linalg.norm(vel - pre_vel, axis=1).astype(np.float32) * float(env.config.policy_hz)
-    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & (~finished) & (~is_suc_ex)
-    idle_stall = (speed < 2.5) & (~finished) & (~is_suc_ex)
+    thrust_stuck = (total_thrust > 0.35) & (speed < 2.5) & (accel_mag < 3.5) & far_from_pole & (~finished) & (~is_suc_ex)
+    idle_stall = (speed < 2.5) & far_from_pole & (~finished) & (~is_suc_ex)
     is_stuck = thrust_stuck | idle_stall
     env.state.stuck_steps = np.where(is_stuck, np.minimum(env.state.stuck_steps + 1, 40), 0)
     esc = 1.0 + 0.04 * env.state.stuck_steps.astype(np.float32)
@@ -1905,13 +1912,13 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
     # Strong penalty for circling/parking directly above/below target without changing altitude!
     no_vert_climb = ((dy > 1.4) & (vel[:, 1] < 1.2)) | ((dy < -1.4) & (vel[:, 1] > -1.2))
     r_vert_park = -1.5 * (vert_blocked & no_vert_climb).astype(np.float32)
-    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32)
-    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc * (~vert_blocked).astype(np.float32)
+    r_speed = wt["w_speed"] * approach_spd * (1.0 - wall_hit) * (~vert_blocked).astype(np.float32) * far_from_pole.astype(np.float32)
+    r_look = wt.get("w_look", 0.12) * _heading_vel_align_xz(quat, vel) * non_suc * (~vert_blocked).astype(np.float32) * far_from_pole.astype(np.float32)
     ang_mag = np.linalg.norm(env.sim.angvel, axis=1).astype(np.float32)
     r_spin = -wt.get("w_spin", 0.22) * (np.maximum(0.0, ang_mag - 1.2) ** 2) * non_suc
     r_wall = -wt["w_wall_hit"] * wall_hit * non_suc
     # Extra penalty for wedging/leaning slowly against a blocking wall + lift shaping to hop over it
-    wall_wedged = ((wall_hit > 0.5) & (speed < 4.5) & (~finished) & (~is_suc_ex)).astype(np.float32)
+    wall_wedged = ((wall_hit > 0.5) & (speed < 4.5) & far_from_pole & (~finished) & (~is_suc_ex)).astype(np.float32)
     fovea_center_min = np.min(env.sim.lidar[:, 96:160], axis=1).astype(np.float32)
     front_blocked = ((fovea_center_min < 0.06) & (dist > 5.0) & (~finished) & (~is_suc_ex)).astype(np.float32)
     r_wall = r_wall - 2.5 * wall_wedged * esc
@@ -1923,17 +1930,28 @@ def _rew_level12(env: LevelEnv, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre
         -wt["w_stuck"] * thrust_stuck.astype(np.float32) * esc
         - 0.60 * idle_stall.astype(np.float32) * esc
     )
-    # Penalty for needlessly orbiting/flying/hovering around the target instead of landing & stopping cleanly!
+    # Clean landing, braking, and wheel-driving shaping:
+    # - Drive on wheels when target is not above and no wall blocks ahead (rockets only for climbs/jumps/suction!)
+    # - Near the pole (< 6m): strongly reward landing on wheels, cutting thrusters, braking, and holding parked!
     near_t = np.clip((10.0 - dist) / 6.0, 0.0, 1.0).astype(np.float32) * non_suc * (~finished).astype(np.float32)
     v_rad = np.sum(vel * dir_g, axis=1).astype(np.float32)
     v_tan = np.sqrt(np.maximum(0.0, speed * speed - v_rad * v_rad)).astype(np.float32)
-    airborne = (np.sum(env.sim.wheel_contact, axis=1) < 0.5).astype(np.float32)
+    airborne = (wheels_on < 2).astype(np.float32)
     at_target_alt = (vert_err < 1.6).astype(np.float32)
     thr_mean_sq = np.mean(env.sim.thruster_level * env.sim.thruster_level, axis=1).astype(np.float32)
     r_orbit = -wt.get("w_orbit", 0.22) * np.maximum(0.0, v_tan - 1.2) * near_t * (1.0 - wall_hit)
-    r_hover = (-wt.get("w_hover", 0.75) * airborne * at_target_alt - 0.55 * thr_mean_sq * at_target_alt - 0.10 * np.maximum(0.0, speed - 3.0) * (dist < 4.5).astype(np.float32)) * near_t
+    flat_open = ((dy < 1.0) & (front_blocked < 0.5) & (~is_suc_ex)).astype(np.float32)
+    in_park_zone = ((dist <= 5.5) & (~is_suc_ex) & (vert_err < 1.6)).astype(np.float32)
+    r_hover = (
+        -wt.get("w_hover", 0.75) * 1.6 * airborne * at_target_alt * near_t
+        - 1.8 * thr_mean_sq * in_park_zone
+        - 0.20 * np.maximum(0.0, speed - 2.5) * in_park_zone
+        - 0.45 * airborne * flat_open
+        + 0.85 * np.clip(1.0 - speed / 6.0, 0.0, 1.0).astype(np.float32) * (1.0 - airborne) * (up_y > 0.80).astype(np.float32) * in_park_zone
+        + 2.5 * at_pole.astype(np.float32)
+    )
     # Thruster fuel efficiency penalty: incentivizes using wheels & suction instead of burning rockets nonstop!
-    r_fuel = -wt.get("w_fuel", 0.12) * thr_mean_sq
+    r_fuel = -wt.get("w_fuel", 0.45) * thr_mean_sq - 0.35 * thr_mean_sq * flat_open
     # Distance-normalized effective speed (m/s) — stronger reward for fast completion!
     elapsed_s = np.maximum(env.state.sim_time, 0.5)
     eff_speed = env.state.prev_h_cap / elapsed_s
