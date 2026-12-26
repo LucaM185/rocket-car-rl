@@ -157,6 +157,11 @@ class _LiveRewardTracker:
         self.cum_rew = np.zeros(sim.num_cars, dtype=np.float32)
         self.tick_terms: dict[str, np.ndarray] = {}
         self.cum_terms: dict[str, np.ndarray] = {}
+        self.freeze_delay_ticks = int(round(3.0 * float(self.config.policy_hz)))
+        self.post_hit_ticks = np.full(sim.num_cars, -1, dtype=np.int32)
+        self.frozen = np.zeros(sim.num_cars, dtype=np.bool_)
+        self.frozen_pos = np.zeros((sim.num_cars, 3), dtype=np.float32)
+        self.frozen_quat = np.zeros((sim.num_cars, 4), dtype=np.float32)
         self.reset_all()
 
     def reset_all(self) -> None:
@@ -170,6 +175,15 @@ class _LiveRewardTracker:
         self.cum_rew.fill(0.0)
         self.tick_terms.clear()
         self.cum_terms.clear()
+        self.post_hit_ticks.fill(-1)
+        self.frozen.fill(False)
+
+    def unfreeze_all(self) -> None:
+        """Wake up all frozen cars when the user moves the pole to a new target."""
+        self.post_hit_ticks.fill(-1)
+        self.frozen.fill(False)
+        self.state.prev_dist[:] = np.linalg.norm(self.sim.car_goals - self.sim.pos, axis=1).astype(np.float32)
+        self.state.prev_vert_err[:] = np.abs(self.sim.car_goals[:, 1] - self.sim.pos[:, 1]).astype(np.float32)
 
     def reset_car(self, ci: int) -> None:
         m = np.zeros(self.sim.num_cars, dtype=np.bool_)
@@ -180,34 +194,61 @@ class _LiveRewardTracker:
         self.state.prev_h_cap[ci] = max(10.0, float(self.state.prev_dist[ci]))
         self.tick_rew[ci] = 0.0
         self.cum_rew[ci] = 0.0
+        self.post_hit_ticks[ci] = -1
+        self.frozen[ci] = False
         for arr in self.tick_terms.values():
             arr[ci] = 0.0
         for arr in self.cum_terms.values():
             arr[ci] = 0.0
 
     def step_eval(self, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, actions) -> None:
+        active = ~self.frozen
         if self.spec is None:
-            self.tick_rew[:] = self.sim.rew
-            self.cum_rew += self.sim.rew
+            self.tick_rew[:] = np.where(active, self.sim.rew, 0.0)
+            self.cum_rew += self.tick_rew
             return
         try:
-            self.state.sim_time += np.float32(1.0 / float(self.config.policy_hz))
+            self.state.sim_time += np.where(active, np.float32(1.0 / float(self.config.policy_hz)), np.float32(0.0))
             fell = (self.sim.pos[:, 1] < -8.0) | (~np.all(np.isfinite(self.sim.pos), axis=1))
-            rew, terms, _succ, _fail = self.spec.compute_reward_and_success(
+            rew, terms, succ, _fail = self.spec.compute_reward_and_success(
                 self, pre_pos, pre_vel, pre_quat, pre_ang, pre_wc, pre_suc, fell, actions
             )
             rew = np.nan_to_num(rew, nan=0.0, posinf=50.0, neginf=-50.0).astype(np.float32)
-            self.tick_rew[:] = rew
-            self.cum_rew += rew
+            # Detect target hit (level success OR within goal_radius of the target pole)
+            dists = np.linalg.norm(self.sim.car_goals - self.sim.pos, axis=1)
+            hit_now = (succ | (dists <= float(self.config.goal_radius))) & (self.post_hit_ticks < 0)
+            self.post_hit_ticks[hit_now] = 0
+            counting = (self.post_hit_ticks >= 0) & (~self.frozen)
+            self.post_hit_ticks[counting] += 1
+            newly_frozen = (self.post_hit_ticks >= self.freeze_delay_ticks) & (~self.frozen)
+            if np.any(newly_frozen):
+                self.frozen[newly_frozen] = True
+                self.frozen_pos[newly_frozen] = self.sim.pos[newly_frozen]
+                self.frozen_quat[newly_frozen] = self.sim.quat[newly_frozen]
+
+            active = ~self.frozen
+            self.tick_rew[:] = np.where(active, rew, 0.0)
+            self.cum_rew += self.tick_rew
             for k, arr in terms.items():
                 a = np.nan_to_num(arr, nan=0.0, posinf=50.0, neginf=-50.0).astype(np.float32)
-                self.tick_terms[k] = a
+                a_act = np.where(active, a, 0.0).astype(np.float32)
+                self.tick_terms[k] = a_act
                 if k not in self.cum_terms:
                     self.cum_terms[k] = np.zeros(self.sim.num_cars, dtype=np.float32)
-                self.cum_terms[k] += a
+                self.cum_terms[k] += a_act
+
+            # Enforce freeze on physics state for all frozen cars
+            if np.any(self.frozen):
+                f = self.frozen
+                self.sim.pos[f] = self.frozen_pos[f]
+                self.sim.quat[f] = self.frozen_quat[f]
+                self.sim.vel[f] = 0.0
+                self.sim.angvel[f] = 0.0
+                self.sim.thruster_level[f] = 0.0
+                self.sim.suction_strength[f] = 0.0
         except Exception:
-            self.tick_rew[:] = self.sim.rew
-            self.cum_rew += self.sim.rew
+            self.tick_rew[:] = np.where(active, self.sim.rew, 0.0)
+            self.cum_rew += self.tick_rew
 
 
 def _pack_state(
@@ -463,6 +504,8 @@ async def run_server(
         else:
             sim.car_goals[:, :] = pole[None, :]
         sim.sync_pole_obs()
+        if state.get("rew_tracker") is not None:
+            state["rew_tracker"].unfreeze_all()
 
     def setup_sim(
         lvl: str,
@@ -897,6 +940,8 @@ async def run_server(
                 st[wedged] += 1
                 st[~wedged] = 0
                 respawn_mask = (sim.pos[:, 1] < -6.5) | (st >= 150)
+                if state.get("rew_tracker") is not None:
+                    respawn_mask = respawn_mask & (~state["rew_tracker"].frozen)
                 if np.any(respawn_mask):
                     idxs = np.nonzero(respawn_mask)[0]
                     for ci in idxs:
