@@ -589,6 +589,8 @@ def load_checkpoint(path: Path, device: torch.device = torch.device("cpu")):
         raw_cfg["peri_dim"] = int(sd["peri.head.1.weight"].shape[0])
     if has_memory and "mingru.norm.weight" in sd:
         raw_cfg["mem_dim"] = int(sd["mingru.norm.weight"].shape[0])
+    if "actor.0.weight" in sd:
+        raw_cfg["hidden_dim"] = int(sd["actor.0.weight"].shape[0])
     # Filter to valid PPOConfig fields for forward/backward compatibility
     valid_fields = set(PPOConfig.__dataclass_fields__.keys())
     cfg = PPOConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
@@ -881,6 +883,7 @@ def train_ppo(
         cfg.vision_scale = res_cfg.vision_scale
         cfg.use_memory = res_cfg.use_memory
         cfg.mem_dim = res_cfg.mem_dim
+        cfg.hidden_dim = res_cfg.hidden_dim
         model = res_model
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
         obs_norm = res_norm
