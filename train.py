@@ -31,6 +31,9 @@ def main() -> None:
     p.add_argument("--mixed-levels", type=str, default=None, help="Comma-separated list of levels for --mixed")
     p.add_argument("--memory", action="store_true", help="Enable MinGRU recurrent memory head in ActorCritic")
     p.add_argument("--mem-dim", type=int, default=128, help="MinGRU hidden state dimension")
+    p.add_argument("--hidden-dim", type=int, default=256, help="Actor & Critic MLP hidden width")
+    p.add_argument("--vision-dim", type=int, default=None, help="Optional Fovea CNN output dim override")
+    p.add_argument("--peri-dim", type=int, default=None, help="Optional Peripheral CNN output dim override")
     p.add_argument("--seq-len", type=int, default=16, help="MinGRU sequence chunk length for PPO updates")
     p.add_argument("--minibatch-size", type=int, default=4096, help="PPO minibatch size")
     args = p.parse_args()
@@ -69,11 +72,18 @@ def main() -> None:
         eval_interval=args.eval_interval,
         replay_interval=args.replay_interval,
         minibatch_size=args.minibatch_size,
+        hidden_dim=args.hidden_dim,
         use_memory=args.memory,
         mem_dim=args.mem_dim,
         seq_len=args.seq_len,
         mixed_levels=mixed_levels,
     )
+    if args.vision_dim is not None:
+        cfg.vision_dim = args.vision_dim
+        cfg.coord_conv = True
+        cfg.vision_scale = 2.2
+    if args.peri_dim is not None:
+        cfg.peri_dim = args.peri_dim
     resume_path = Path(args.resume) if args.resume else None
     summary = train_ppo(cfg, run_dir=run_dir, verbose=True, record_replays=not args.no_replays, resume_from=resume_path)
     print(f"\nFinished: best_eval_sr={summary['best_eval_sr']*100:.1f}% | report={run_dir.resolve() / 'report.html'}")
