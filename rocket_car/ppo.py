@@ -908,6 +908,21 @@ def train_ppo(
     buf_boot = np.empty((T, N), dtype=np.float32)
     buf_h0 = np.empty((num_chunks, N, model.mem_dim), dtype=np.float32) if model.use_memory else None
     h_state = model.init_hidden(N, device)
+    use_mps_amp = bool(cfg.use_amp and device.type == "mps")
+    # Pure-FP16 inference mirror (cuts 3.5M weights 14.1MB -> 7.0MB so they stay hot in M1 Pro GPU L2/SLC!)
+    inf_model: ActorCritic | None = None
+    if use_mps_amp:
+        import copy as _copy
+        inf_model = _copy.deepcopy(model).half().to(device)
+        inf_model.eval()
+        if h_state is not None:
+            h_state = h_state.half()
+
+    def _sync_inf_model() -> None:
+        if inf_model is not None:
+            with torch.no_grad():
+                for p_dst, p_src in zip(inf_model.parameters(), model.parameters()):
+                    p_dst.data.copy_(p_src.data)
 
     num_updates = max(1, cfg.total_steps // (T * N))
     obs = env.reset(seed=cfg.seed)
@@ -1056,23 +1071,30 @@ def train_ppo(
                         env.reward_weights[wk] = float(wv)
             ti0 = time.perf_counter()
             if buf_h0 is not None and t % seq_len == 0:
-                buf_h0[t // seq_len] = h_state.cpu().numpy()
+                buf_h0[t // seq_len] = h_state.float().cpu().numpy()
             norm_obs = obs_norm.normalize(obs)
             buf_obs[t] = norm_obs
             if buf_lidar is not None:
                 buf_lidar[t] = env.sim.lidar.astype(np.float16)
             if buf_peri is not None:
                 buf_peri[t] = env.sim.peri_lidar.astype(np.float16)
-            o_t = torch.from_numpy(norm_obs).to(device)
-            l_t = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
-            p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
-            with torch.no_grad():
-                raw_act_t, logp_t, val_t, h_state = model.act(o_t, l_t, peri=p_t, h_state=h_state, return_h=True)
-            raw_act_np = raw_act_t.cpu().numpy().astype(np.float32)
+            if inf_model is not None:
+                o_t = torch.from_numpy(norm_obs).to(device, dtype=torch.float16)
+                l_t = torch.from_numpy(env.sim.lidar).to(device, dtype=torch.float16) if cfg.use_vision else None
+                p_t = torch.from_numpy(env.sim.peri_lidar).to(device, dtype=torch.float16) if cfg.use_peri else None
+                with torch.no_grad():
+                    raw_act_t, logp_t, val_t, h_state = inf_model.act(o_t, l_t, peri=p_t, h_state=h_state, return_h=True)
+            else:
+                o_t = torch.from_numpy(norm_obs).to(device)
+                l_t = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
+                p_t = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
+                with torch.no_grad():
+                    raw_act_t, logp_t, val_t, h_state = model.act(o_t, l_t, peri=p_t, h_state=h_state, return_h=True)
+            raw_act_np = raw_act_t.float().cpu().numpy().astype(np.float32)
             clipped_act_np = np.clip(raw_act_np, -1.0, 1.0)
             buf_act[t] = raw_act_np
-            buf_logp[t] = logp_t.cpu().numpy().astype(np.float32)
-            buf_val[t] = val_t.cpu().numpy().astype(np.float32)
+            buf_logp[t] = logp_t.float().cpu().numpy().astype(np.float32)
+            buf_val[t] = val_t.float().cpu().numpy().astype(np.float32)
             tot_inf_s += time.perf_counter() - ti0
 
             ts0 = time.perf_counter()
@@ -1095,7 +1117,7 @@ def train_ppo(
                     trunc_o = torch.from_numpy(obs_norm.normalize(obs[trunc_idx])).to(device)
                     trunc_l = torch.from_numpy(env.sim.lidar[trunc_idx]).to(device) if cfg.use_vision else None
                     trunc_p = torch.from_numpy(env.sim.peri_lidar[trunc_idx]).to(device) if cfg.use_peri else None
-                    trunc_h = h_state[torch.from_numpy(trunc_idx).to(device)] if h_state is not None else None
+                    trunc_h = h_state[torch.from_numpy(trunc_idx).to(device)].float() if h_state is not None else None
                     trunc_v = model.value(trunc_o, trunc_l, trunc_p, h_state=trunc_h).cpu().numpy().astype(np.float32)
                 buf_boot[t] = 0.0
                 buf_boot[t, trunc_idx] = trunc_v
@@ -1118,7 +1140,8 @@ def train_ppo(
             last_o = torch.from_numpy(obs_norm.normalize(obs)).to(device)
             last_l = torch.from_numpy(env.sim.lidar).to(device) if cfg.use_vision else None
             last_p = torch.from_numpy(env.sim.peri_lidar).to(device) if cfg.use_peri else None
-            last_val = model.value(last_o, last_l, last_p, h_state=h_state).cpu().numpy().astype(np.float32)
+            last_h = h_state.float() if h_state is not None else None
+            last_val = model.value(last_o, last_l, last_p, h_state=last_h).cpu().numpy().astype(np.float32)
 
         adv = np.zeros((T, N), dtype=np.float32)
         last_gae = np.zeros((N,), dtype=np.float32)
@@ -1168,25 +1191,29 @@ def train_ppo(
 
             for _ in range(cfg.epochs):
                 perm = torch.randperm(S, device=device)
+                ep_pg = torch.zeros((), device=device)
+                ep_vf = torch.zeros((), device=device)
+                ep_ent = torch.zeros((), device=device)
+                ep_kl = torch.zeros((), device=device)
+                n_mb = 0
                 for start in range(0, S, mb_seqs):
                     idx = perm[start : start + mb_seqs]
-                    mb_lidar = s_lidar[idx].float() if s_lidar is not None else None
-                    mb_peri = s_peri[idx].float() if s_peri is not None else None
                     if use_mps_amp:
+                        mb_lidar = s_lidar[idx] if s_lidar is not None else None
+                        mb_peri = s_peri[idx] if s_peri is not None else None
                         with torch.autocast("mps", dtype=torch.float16):
                             new_lp, ent, new_v = model.evaluate_actions(
                                 s_obs[idx], s_act[idx], mb_lidar, mb_peri, h0=s_h0[idx], done_seq=s_done[idx]
                             )
                     else:
+                        mb_lidar = s_lidar[idx].float() if s_lidar is not None else None
+                        mb_peri = s_peri[idx].float() if s_peri is not None else None
                         new_lp, ent, new_v = model.evaluate_actions(
                             s_obs[idx], s_act[idx], mb_lidar, mb_peri, h0=s_h0[idx], done_seq=s_done[idx]
                         )
                     log_ratio = new_lp - s_logp[idx]
                     ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                    if approx_kl > 1.5 * cfg.target_kl:
-                        early_stop = True
-                        break
+                    kl_t = ((ratio - 1.0) - log_ratio).mean()
 
                     mb_adv = s_adv[idx]
                     surr1 = ratio * mb_adv
@@ -1206,11 +1233,19 @@ def train_ppo(
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     optimizer.step()
 
-                    pg_losses.append(float(pg_loss.item()))
-                    vf_losses.append(float(vf_loss.item()))
-                    ent_vals.append(float(ent_loss.item()))
-                    kl_vals.append(float(approx_kl))
-                if early_stop:
+                    ep_pg = ep_pg + pg_loss.detach()
+                    ep_vf = ep_vf + vf_loss.detach()
+                    ep_ent = ep_ent + ent_loss.detach()
+                    ep_kl = ep_kl + kl_t.detach()
+                    n_mb += 1
+                inv_mb = 1.0 / max(1, n_mb)
+                mean_kl = float((ep_kl * inv_mb).item())
+                pg_losses.append(float((ep_pg * inv_mb).item()))
+                vf_losses.append(float((ep_vf * inv_mb).item()))
+                ent_vals.append(float((ep_ent * inv_mb).item()))
+                kl_vals.append(mean_kl)
+                if mean_kl > 1.5 * cfg.target_kl:
+                    early_stop = True
                     break
         else:
             # --- Fast on-device flat PPO update (zero per-minibatch CPU<->MPS transfers!) ---
@@ -1230,21 +1265,25 @@ def train_ppo(
 
             for _ in range(cfg.epochs):
                 perm = torch.randperm(batch_n, device=device)
+                ep_pg = torch.zeros((), device=device)
+                ep_vf = torch.zeros((), device=device)
+                ep_ent = torch.zeros((), device=device)
+                ep_kl = torch.zeros((), device=device)
+                n_mb = 0
                 for start in range(0, batch_n, mb):
                     idx = perm[start : start + mb]
-                    mb_lidar = f_lidar_t[idx].float() if f_lidar_t is not None else None
-                    mb_peri = f_peri_t[idx].float() if f_peri_t is not None else None
                     if use_mps_amp:
+                        mb_lidar = f_lidar_t[idx] if f_lidar_t is not None else None
+                        mb_peri = f_peri_t[idx] if f_peri_t is not None else None
                         with torch.autocast("mps", dtype=torch.float16):
                             new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
                     else:
+                        mb_lidar = f_lidar_t[idx].float() if f_lidar_t is not None else None
+                        mb_peri = f_peri_t[idx].float() if f_peri_t is not None else None
                         new_lp, ent, new_v = model.evaluate_actions(f_obs[idx], f_act[idx], mb_lidar, mb_peri)
                     log_ratio = new_lp - f_logp[idx]
                     ratio = torch.exp(log_ratio.clamp(-10.0, 10.0))
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                    if approx_kl > 1.5 * cfg.target_kl:
-                        early_stop = True
-                        break
+                    kl_t = ((ratio - 1.0) - log_ratio).mean()
 
                     mb_adv = f_adv[idx]
                     surr1 = ratio * mb_adv
@@ -1264,12 +1303,21 @@ def train_ppo(
                     nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
                     optimizer.step()
 
-                    pg_losses.append(float(pg_loss.item()))
-                    vf_losses.append(float(vf_loss.item()))
-                    ent_vals.append(float(ent_loss.item()))
-                    kl_vals.append(float(approx_kl))
-                if early_stop:
+                    ep_pg = ep_pg + pg_loss.detach()
+                    ep_vf = ep_vf + vf_loss.detach()
+                    ep_ent = ep_ent + ent_loss.detach()
+                    ep_kl = ep_kl + kl_t.detach()
+                    n_mb += 1
+                inv_mb = 1.0 / max(1, n_mb)
+                mean_kl = float((ep_kl * inv_mb).item())
+                pg_losses.append(float((ep_pg * inv_mb).item()))
+                vf_losses.append(float((ep_vf * inv_mb).item()))
+                ent_vals.append(float((ep_ent * inv_mb).item()))
+                kl_vals.append(mean_kl)
+                if mean_kl > 1.5 * cfg.target_kl:
+                    early_stop = True
                     break
+        _sync_inf_model()
         tot_upd_s += time.perf_counter() - tu0
 
         # --- Logging & evaluation ---
