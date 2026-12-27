@@ -43,17 +43,7 @@ def main() -> None:
         if args.mixed_levels:
             mixed_levels = tuple(x.strip() for x in args.mixed_levels.split(",") if x.strip() in LEVEL_SPECS)
         else:
-            mixed_levels = (
-                "level1_drive",
-                "level2_wall_jump",
-                "level6_ceiling",
-                "level7_parking",
-                "level8_overtake",
-                "level9_pole_chase",
-                "level10_gauntlet",
-                "level11_vision_holes",
-                "level12_proc_arena",
-            )
+            mixed_levels = tuple(LEVEL_SPECS.keys())
 
     run_dir = Path(args.run_dir) if args.run_dir else Path("runs") / (f"mixed_all_seed{args.seed}" if mixed_levels else f"{args.level}_seed{args.seed}")
     cfg = PPOConfig(
