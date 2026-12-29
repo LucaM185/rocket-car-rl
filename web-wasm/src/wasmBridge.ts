@@ -40,7 +40,7 @@ interface WasmEngine {
   _sim_get_goal(): number;
 }
 
-type WasmFactory = (opts: { locateFile: (path: string) => string }) => Promise<WasmEngine>;
+type WasmFactory = (opts: { locateFile: (path: string) => string; wasmBinary?: ArrayBuffer }) => Promise<WasmEngine>;
 
 export function createEmptyCarState(): CarState {
   return {
@@ -101,21 +101,38 @@ export class WasmBridge {
   public async init(initialMapId?: string, initialCount: ActiveCarCount = 1): Promise<MapSpec> {
     this.activeCount = initialCount;
 
-    const [mapsRes, wasmMod] = await Promise.all([
+    // Fetch maps.json, WASM glue + binary, and the default model all in parallel (1 network RTT!)
+    const preloadDefaultModel = !initialMapId || initialMapId === "level15_omni_proc";
+    const modUrl = new URL("./wasm/engine.js", window.location.href).href;
+
+    const [mapsRes, wasmBinaryBuf, importedMod, defaultModelBuf] = await Promise.all([
       fetch("./maps.json"),
-      (async () => {
-        const modUrl = new URL("./wasm/engine.js", window.location.href).href;
-        const imported = (await import(/* @vite-ignore */ modUrl)) as { default: WasmFactory };
-        return imported.default({
-          locateFile: (p: string) => `./wasm/${p}`,
-        });
-      })(),
+      fetch("./wasm/engine.wasm").then((r) => {
+        if (!r.ok) throw new Error(`Failed to load engine.wasm (HTTP ${r.status})`);
+        return r.arrayBuffer();
+      }),
+      import(/* @vite-ignore */ modUrl) as Promise<{ default: WasmFactory }>,
+      preloadDefaultModel
+        ? fetch("./models/omni_v7.bin").then((r) => (r.ok ? r.arrayBuffer() : null))
+        : Promise.resolve(null),
     ]);
 
     if (!mapsRes.ok) {
       throw new Error(`Failed to load maps.json (HTTP ${mapsRes.status})`);
     }
-    this.manifest = (await mapsRes.json()) as MapsManifest;
+    if (defaultModelBuf) {
+      this.modelsCache.set("omni_v7", new Uint8Array(defaultModelBuf));
+    }
+
+    const [manifest, wasmMod] = await Promise.all([
+      mapsRes.json() as Promise<MapsManifest>,
+      importedMod.default({
+        wasmBinary: wasmBinaryBuf,
+        locateFile: (p: string) => `./wasm/${p}`,
+      }),
+    ]);
+
+    this.manifest = manifest;
     this.engine = wasmMod;
 
     if (!this.manifest.maps.length) {

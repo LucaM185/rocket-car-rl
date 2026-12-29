@@ -53,9 +53,16 @@ export interface SlabTextures {
   bumpMap: THREE.CanvasTexture;
 }
 
+let cachedSlabTex: SlabTextures | null = null;
+let cachedTrackTex: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } | null = null;
+let cachedPoolTex: THREE.CanvasTexture | null = null;
+let cachedGlowTex: THREE.CanvasTexture | null = null;
+let cachedShadowTex: THREE.CanvasTexture | null = null;
+
 /** Matte dark slate-blue concrete/composite slab with multi-octave roughness variation (no obvious tiling). */
 export function createSlateSlabTextures(): SlabTextures {
-  const size = 512;
+  if (cachedSlabTex) return cachedSlabTex;
+  const size = 256;
   const n1 = createTileableNoise(size, 6, 101);
   const n2 = createTileableNoise(size, 16, 202);
   const n3 = createTileableNoise(size, 42, 303);
@@ -133,17 +140,19 @@ export function createSlateSlabTextures(): SlabTextures {
     return tex;
   };
 
-  return {
+  cachedSlabTex = {
     map: configure(albedoCanvas, true),
     roughnessMap: configure(roughCanvas, false),
     bumpMap: configure(bumpCanvas, false),
   };
+  return cachedSlabTex;
 }
 
 /** Pale grey curved track ribbon with crisp dashed center line & faint longitudinal wear. */
 export function createCurvedTrackTextures(): { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } {
-  const w = 512;
-  const h = 512;
+  if (cachedTrackTex) return cachedTrackTex;
+  const w = 256;
+  const h = 256;
   const n1 = createTileableNoise(w, 12, 505);
   const rng = mulberry32(606);
 
@@ -213,11 +222,13 @@ export function createCurvedTrackTextures(): { map: THREE.CanvasTexture; roughne
   roughnessMap.wrapT = THREE.RepeatWrapping;
   roughnessMap.anisotropy = 8;
 
-  return { map, roughnessMap };
+  cachedTrackTex = { map, roughnessMap };
+  return cachedTrackTex;
 }
 
 /** Soft radial elongated light pool texture for low-angle corner fixtures on slabs. */
 export function createCornerPoolTexture(): THREE.CanvasTexture {
+  if (cachedPoolTex) return cachedPoolTex;
   const size = 256;
   const canvas = document.createElement("canvas");
   canvas.width = size;
@@ -237,11 +248,13 @@ export function createCornerPoolTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
+  cachedPoolTex = tex;
   return tex;
 }
 
 /** Soft circular glow sprite for particles, nozzle glow, and goal core. */
 export function createSoftGlowTexture(): THREE.CanvasTexture {
+  if (cachedGlowTex) return cachedGlowTex;
   const size = 128;
   const canvas = document.createElement("canvas");
   canvas.width = size;
@@ -256,11 +269,13 @@ export function createSoftGlowTexture(): THREE.CanvasTexture {
   ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  cachedGlowTex = tex;
   return tex;
 }
 
 /** Soft dark contact shadow ellipse texture placed under car on suction surface. */
 export function createContactShadowTexture(): THREE.CanvasTexture {
+  if (cachedShadowTex) return cachedShadowTex;
   const size = 256;
   const canvas = document.createElement("canvas");
   canvas.width = size;
@@ -280,5 +295,6 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
   ctx.arc(0, 0, size * 0.48, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
-  return new THREE.CanvasTexture(canvas);
+  cachedShadowTex = new THREE.CanvasTexture(canvas);
+  return cachedShadowTex;
 }

@@ -108,6 +108,12 @@ class RoadsterWasmApp {
     this.elLoadingOverlay = document.getElementById("loading-overlay")!;
     this.elLoadingText = document.getElementById("loading-text")!;
 
+    // Kick off WASM + maps.json + default model fetches immediately so downloads overlap with WebGL setup
+    const q = new URLSearchParams(window.location.search);
+    const reqMap = q.get("map") ?? undefined;
+    const reqCount: ActiveCarCount = q.get("cars") === "1" ? 1 : 15;
+    const initPromise = this.bridge.init(reqMap, reqCount);
+
     // Renderer
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -251,16 +257,12 @@ class RoadsterWasmApp {
       },
     };
 
-    void this.init();
+    void this.init(initPromise, reqCount);
   }
 
-  private async init(): Promise<void> {
+  private async init(initPromise: Promise<MapSpec>, reqCount: ActiveCarCount): Promise<void> {
     try {
-      const q = new URLSearchParams(window.location.search);
-      const reqMap = q.get("map") ?? undefined;
-      const reqCount: ActiveCarCount = q.get("cars") === "1" ? 1 : 15;
-
-      const initialMap = await this.bridge.init(reqMap, reqCount);
+      const initialMap = await initPromise;
 
       // Populate map selector
       this.elMapSelect.innerHTML = this.bridge

@@ -45,19 +45,31 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
   const surfaceMeshes: THREE.Object3D[] = [];
   const enclosureItems: Array<{ mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial; defaultCastShadow: boolean }> = [];
 
+  // Shared cached procedural textures (created once per session, never disposed per map)
   const slabTex = createSlateSlabTextures();
   const trackTex = createCurvedTrackTextures();
   const poolTex = createCornerPoolTexture();
   const glowTex = createSoftGlowTexture();
-  disposables.push(
-    slabTex.map,
-    slabTex.roughnessMap,
-    slabTex.bumpMap,
-    trackTex.map,
-    trackTex.roughnessMap,
-    poolTex,
-    glowTex
-  );
+
+  const floorSlabMat = new THREE.MeshStandardMaterial({
+    color: 0xe4eaf4,
+    map: slabTex.map,
+    roughnessMap: slabTex.roughnessMap,
+    bumpMap: slabTex.bumpMap,
+    bumpScale: 0.025,
+    roughness: 1.0,
+    metalness: 0.08,
+  });
+  const ceilingSlabMat = new THREE.MeshStandardMaterial({
+    color: 0xd4dced,
+    map: slabTex.map,
+    roughnessMap: slabTex.roughnessMap,
+    bumpMap: slabTex.bumpMap,
+    bumpScale: 0.025,
+    roughness: 1.0,
+    metalness: 0.08,
+  });
+  disposables.push(floorSlabMat, ceilingSlabMat);
 
   // Shared materials
   const redEdgeMat = new THREE.MeshBasicMaterial({
@@ -246,30 +258,24 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
 
     const repeatX = Math.max(1, (hx * 2) / 14);
     const repeatZ = Math.max(1, (hz * 2) / 14);
-    const mapClone = slabTex.map.clone();
-    mapClone.repeat.set(repeatX, repeatZ);
-    mapClone.needsUpdate = true;
-    const roughClone = slabTex.roughnessMap.clone();
-    roughClone.repeat.set(repeatX, repeatZ);
-    roughClone.needsUpdate = true;
-    const bumpClone = slabTex.bumpMap.clone();
-    bumpClone.repeat.set(repeatX, repeatZ);
-    bumpClone.needsUpdate = true;
-    disposables.push(mapClone, roughClone, bumpClone);
 
-    const slabMat = new THREE.MeshStandardMaterial({
-      color: isCeilingSlab ? 0xd4dced : 0xe4eaf4,
-      map: mapClone,
-      roughnessMap: roughClone,
-      bumpMap: bumpClone,
-      bumpScale: 0.025,
-      roughness: 1.0,
-      metalness: 0.08,
-    });
-    disposables.push(slabMat);
-
+    // Scale UVs on the geometry directly so all slabs share 1 GPU texture set (no per-box texture clones!)
     const geo = new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2);
+    const uvAttr = geo.attributes.uv;
+    for (let i = 0; i < uvAttr.count; i++) {
+      uvAttr.setXY(i, uvAttr.getX(i) * repeatX, uvAttr.getY(i) * repeatZ);
+    }
+    uvAttr.needsUpdate = true;
     disposables.push(geo);
+
+    let slabMat: THREE.MeshStandardMaterial;
+    if (isEnclosure) {
+      slabMat = (isCeilingSlab ? ceilingSlabMat : floorSlabMat).clone();
+      disposables.push(slabMat);
+    } else {
+      slabMat = isCeilingSlab ? ceilingSlabMat : floorSlabMat;
+    }
+
     const mesh = new THREE.Mesh(geo, slabMat);
     mesh.receiveShadow = true;
     const defaultCastShadow = isCeilingSlab || !isFlatSlab;
