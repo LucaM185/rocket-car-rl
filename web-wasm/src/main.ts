@@ -1,7 +1,6 @@
 import "./style.css";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
@@ -125,23 +124,16 @@ class RoadsterWasmApp {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = VIEWER_CONFIG.post.exposure;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
     // Dark void scene
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(VIEWER_CONFIG.voidColor);
 
-    // Restrained studio reflections for clearcoat paint
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const roomEnv = new RoomEnvironment();
-    this.scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
-    this.scene.environmentIntensity = 0.28;
-    roomEnv.dispose();
-    pmrem.dispose();
-
-    // Base lighting (kept restrained so corner light pools dominate and white paint never blooms)
-    const hemi = new THREE.HemisphereLight(0xaec2e6, 0x0a0d14, 0.22);
+    // Base lighting (kept restrained so corner light pools dominate and white paint never blooms;
+    // skips PMREMGenerator/RoomEnvironment cubemap compilation for fast cold loads)
+    const hemi = new THREE.HemisphereLight(0xb8ccf0, 0x0d121c, 0.42);
     this.scene.add(hemi);
 
     const keyDir = new THREE.DirectionalLight(0xeef3ff, 0.78);
@@ -159,7 +151,7 @@ class RoadsterWasmApp {
     keyDir.shadow.normalBias = 0.04;
     this.scene.add(keyDir);
 
-    const rimDir = new THREE.DirectionalLight(0x88a8dc, 0.36);
+    const rimDir = new THREE.DirectionalLight(0x88a8dc, 0.48);
     rimDir.position.set(-18, 10, 48);
     this.scene.add(rimDir);
 

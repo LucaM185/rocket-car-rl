@@ -55,8 +55,6 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     color: 0xe4eaf4,
     map: slabTex.map,
     roughnessMap: slabTex.roughnessMap,
-    bumpMap: slabTex.bumpMap,
-    bumpScale: 0.025,
     roughness: 1.0,
     metalness: 0.08,
   });
@@ -64,8 +62,6 @@ export function buildWorldVisuals(world: WorldData): WorldVisuals {
     color: 0xd4dced,
     map: slabTex.map,
     roughnessMap: slabTex.roughnessMap,
-    bumpMap: slabTex.bumpMap,
-    bumpScale: 0.025,
     roughness: 1.0,
     metalness: 0.08,
   });

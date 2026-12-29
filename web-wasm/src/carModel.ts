@@ -195,24 +195,18 @@ function buildPlaceholderBodyParts(detail: "high" | "med" | "low"): MaterialPart
     drlGeos.push(prepGeo(drl));
   }
 
-  const paintMat = new THREE.MeshPhysicalMaterial({
-    color: 0xcbd2dc,
-    metalness: 0.06,
-    roughness: 0.28,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.12,
-    envMapIntensity: 0.42,
+  const paintMat = new THREE.MeshStandardMaterial({
+    color: 0xd0d7e2,
+    metalness: 0.14,
+    roughness: 0.22,
     emissive: 0x000000,
     emissiveIntensity: 0,
   });
 
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x05080d,
-    metalness: 0.14,
-    roughness: 0.14,
-    clearcoat: 0.65,
-    clearcoatRoughness: 0.18,
-    envMapIntensity: 0.24,
+  const glassMat = new THREE.MeshStandardMaterial({
+    color: 0x060a12,
+    metalness: 0.28,
+    roughness: 0.12,
     emissive: 0x000000,
   });
 

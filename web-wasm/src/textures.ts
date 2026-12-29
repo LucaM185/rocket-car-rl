@@ -50,7 +50,6 @@ function createTileableNoise(size: number, grid: number, seed: number): Float32A
 export interface SlabTextures {
   map: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
 }
 
 let cachedSlabTex: SlabTextures | null = null;
@@ -80,12 +79,6 @@ export function createSlateSlabTextures(): SlabTextures {
   const rCtx = roughCanvas.getContext("2d")!;
   const rImg = rCtx.createImageData(size, size);
 
-  const bumpCanvas = document.createElement("canvas");
-  bumpCanvas.width = size;
-  bumpCanvas.height = size;
-  const bCtx = bumpCanvas.getContext("2d")!;
-  const bImg = bCtx.createImageData(size, size);
-
   for (let i = 0; i < size * size; i++) {
     const fbm = n1[i] * 0.56 + n2[i] * 0.28 + n3[i] * 0.16;
     const micro = (rng() - 0.5) * 0.04;
@@ -104,17 +97,10 @@ export function createSlateSlabTextures(): SlabTextures {
     rImg.data[idx + 1] = rough;
     rImg.data[idx + 2] = rough;
     rImg.data[idx + 3] = 255;
-
-    const bump = Math.round(h * 255);
-    bImg.data[idx] = bump;
-    bImg.data[idx + 1] = bump;
-    bImg.data[idx + 2] = bump;
-    bImg.data[idx + 3] = 255;
   }
 
   aCtx.putImageData(aImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
-  bCtx.putImageData(bImg, 0, 0);
 
   // Subtle scuff streaks (very faint, breaks up uniformity)
   aCtx.strokeStyle = "rgba(180, 198, 224, 0.025)";
@@ -143,7 +129,6 @@ export function createSlateSlabTextures(): SlabTextures {
   cachedSlabTex = {
     map: configure(albedoCanvas, true),
     roughnessMap: configure(roughCanvas, false),
-    bumpMap: configure(bumpCanvas, false),
   };
   return cachedSlabTex;
 }
