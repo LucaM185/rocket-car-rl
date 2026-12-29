@@ -1037,6 +1037,12 @@ def train_ppo(
         if stop_event is not None and stop_event.is_set():
             stopped_early = True
             break
+        # Cosine LR decay (lr -> 0.15 * lr) so large models converge sharply instead of oscillating
+        if num_updates >= 20:
+            prog = float(upd - 1) / float(max(1, num_updates - 1))
+            cur_lr = cfg.lr * (0.15 + 0.85 * 0.5 * (1.0 + float(np.cos(np.pi * prog))))
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
         # Failure-weighted prioritized map replay every 3 updates (works in both mixed & single procedural runs!)
         if mixed_env is not None and upd > 1 and (upd - 1) % 3 == 0:
             obs = mixed_env.randomize_procedural()

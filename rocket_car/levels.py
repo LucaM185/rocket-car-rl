@@ -2456,8 +2456,9 @@ def randomize_omni_proc(
 
 
 def assign_omni_proc_exercises(world: WorldGeometry, sim: RocketCarSim, state: LevelState, idxs: np.ndarray, rng: np.random.Generator) -> None:
-    """Balanced 4-skill 1-step exercises inside the unified omni-arena:
-    25% UP vertical nav, 25% DOWN vertical nav, 25% THROUGH random wall hole, 25% SUCTION wall/ceiling!
+    """Balanced 4-mode 1-step exercises inside the unified omni-arena (all land-and-parkable!):
+    25% UP onto high stacked platform, 25% DOWN off high deck, 25% THROUGH random wall hole,
+    25% RANDOM RECOVERY from awkward/bad mid-air tilted & moving states!
     """
     decks: list[tuple[float, float, float, float, float]] = []
     for idx in range(5, min(11, len(world._boxes))):
@@ -2471,26 +2472,14 @@ def assign_omni_proc_exercises(world: WorldGeometry, sim: RocketCarSim, state: L
         hole_x = float(bc_b[0])
         hole_z = float(bc_b[2])
         hole_y = 0.5 * ((float(bc_b[1]) + float(bh_b[1])) + (float(bc_t[1]) - float(bh_t[1])))
-    # Suction spots from walls (15..18) & ceiling bridges (19..21)
-    suc_anchors: list[tuple[tuple[float, float, float], tuple[float, float, float], float]] = []
-    for idx in range(19, min(22, len(world._boxes))):
-        c, h, _, _ = world._boxes[idx]
-        cx, cy, cz = float(c[0]), float(c[1]), float(c[2])
-        suc_anchors.append(((cx, 0.72, cz - 7.5), (cx, cy - float(h[1]) - 0.55, cz), 0.0))
-    for idx in range(15, min(19, len(world._boxes))):
-        c, h, _, _ = world._boxes[idx]
-        wx, wy, wz = float(c[0]), float(c[1]), float(c[2])
-        if h[0] > h[2]:
-            fz = wz - float(h[2]) - 0.65
-            suc_anchors.append(((wx, 0.72, fz - 7.5), (wx, wy + 0.5, fz), 0.0))
-        else:
-            fx = wx - float(h[0]) - 0.65
-            suc_anchors.append(((fx - 7.5, 0.72, wz), (fx, wy + 0.5, wz), 0.5 * math.pi))
 
     for ci in idxs:
         ci_i = int(ci)
         mode = int(rng.integers(0, 4))
         is_suc = False
+        pitch = 0.0
+        roll = 0.0
+        vx = vy = vz = 0.0
         if mode == 0 and decks:
             # UP vertical nav onto high stacked platform
             td = decks[int(rng.integers(0, len(decks)))]
@@ -2517,24 +2506,48 @@ def assign_omni_proc_exercises(world: WorldGeometry, sim: RocketCarSim, state: L
             ty = 0.85
             yaw = math.atan2(tx - sx, tz - sz) + float(rng.uniform(-0.6, 0.6))
         elif mode == 2:
-            # THROUGH random wall-hole vision sprint
+            # THROUGH random wall-hole vision sprint — target sits cleanly on the floor (ty=0.85) so car can land & park!
             sx = float(rng.uniform(-8.0, 8.0))
             sy = 0.72
             sz = hole_z - float(rng.uniform(11.0, 15.0))
-            tx = hole_x + float(rng.uniform(-2.0, 2.0))
-            ty = max(1.0, hole_y - 0.5)
-            tz = hole_z + float(rng.uniform(7.0, 11.0))
-            yaw = float(rng.uniform(-0.25, 0.25))
+            tx = hole_x + float(rng.uniform(-2.5, 2.5))
+            ty = 0.85
+            tz = hole_z + float(rng.uniform(7.0, 12.0))
+            yaw = float(rng.uniform(-0.35, 0.35))
         else:
-            # SUCTION onto random vertical wall or overhead bridge ceiling
-            is_suc = True
-            sp, tp, yaw = suc_anchors[int(rng.integers(0, len(suc_anchors)))] if suc_anchors else ((0.0, 0.72, 0.0), (0.0, 5.0, 8.0), 0.0)
-            sx = float(np.clip(sp[0] + float(rng.uniform(-1.5, 1.5)), -30.0, 30.0))
-            sy = sp[1]
-            sz = float(np.clip(sp[2] + float(rng.uniform(-1.5, 1.5)), -30.0, 30.0))
-            tx, ty, tz = tp[0], tp[1], tp[2]
+            # RANDOM RECOVERY: awkward mid-air/tilted/moving spawn anywhere in the arena -> recover upright, navigate, land & park!
+            sx = float(rng.uniform(-26.0, 26.0))
+            sz = float(rng.uniform(-26.0, 26.0))
+            sy = float(rng.uniform(1.8, 7.5))
+            yaw = float(rng.uniform(-math.pi, math.pi))
+            pitch = float(rng.uniform(-0.75, 0.75))  # up to +-43 deg pitch
+            roll = float(rng.uniform(-0.85, 0.85))   # up to +-49 deg roll
+            vx = float(rng.uniform(-7.0, 7.0))
+            vy = float(rng.uniform(-3.0, 4.0))
+            vz = float(rng.uniform(-7.0, 7.0))
+            if decks and rng.random() < 0.45:
+                td = decks[int(rng.integers(0, len(decks)))]
+                tx = td[0] + float(rng.uniform(-td[3] * 0.5, td[3] * 0.5))
+                tz = td[2] + float(rng.uniform(-td[4] * 0.5, td[4] * 0.5))
+                ty = td[1] + 0.85
+            else:
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                rad = float(rng.uniform(10.0, 20.0))
+                tx = float(np.clip(sx + math.cos(ang) * rad, -28.0, 28.0))
+                tz = float(np.clip(sz + math.sin(ang) * rad, -28.0, 28.0))
+                ty = 0.85
+
         sim.pos[ci_i, :] = np.array([sx, sy, sz], dtype=np.float32)
-        sim.quat[ci_i, :] = np.array([math.cos(0.5 * yaw), 0.0, math.sin(0.5 * yaw), 0.0], dtype=np.float32)
+        cy, sy_a = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+        cp, sp_a = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+        cr, sr_a = math.cos(0.5 * roll), math.sin(0.5 * roll)
+        sim.quat[ci_i, :] = np.array([
+            cy * cp * cr + sy_a * sp_a * sr_a,
+            cy * sp_a * cr + sy_a * cp * sr_a,
+            sy_a * cp * cr - cy * sp_a * sr_a,
+            cy * cp * sr_a - sy_a * sp_a * cr,
+        ], dtype=np.float32)
+        sim.vel[ci_i, :] = np.array([vx, vy, vz], dtype=np.float32)
         pt = np.array([tx, ty, tz], dtype=np.float32)
         sim.car_goals[ci_i, :] = pt
         state.side_at_gate[ci_i] = is_suc
@@ -2557,7 +2570,7 @@ def _build_level15(difficulty: float) -> tuple[WorldGeometry, SimConfig]:
         w.add_box(center=center, half_extents=half, flags=flags)
     # Curved cylindrical arc transition ramp
     w.add_arc(center=(-20.0, 7.85, 18.0), radius=7.5, width=9.0, thickness=0.7, theta_min=0.40 * math.pi, theta_max=1.0 * math.pi, flags=0)
-    cfg = SimConfig(spawn_pos=(0.0, 0.72, -12.0), spawn_pos_noise=1.5, spawn_yaw_noise=0.5, goal_pos=(0.0, 6.5, 12.0), goal_radius=3.5, max_episode_steps=180)
+    cfg = SimConfig(spawn_pos=(0.0, 0.72, -12.0), spawn_pos_noise=1.5, spawn_yaw_noise=0.5, goal_pos=(0.0, 6.5, 12.0), goal_radius=3.5, max_episode_steps=240)
     return w, cfg
 
 
