@@ -66,20 +66,22 @@ def _list_checkpoints() -> list[dict[str, Any]]:
     runs_dir = Path("runs")
     if not runs_dir.exists():
         return out
-    sr_cache: dict[Path, float] = {}
+    sr_cache: dict[Path, tuple[float, str]] = {}
     for p in runs_dir.glob("*/*.pt"):
         run_dir = p.parent
         if run_dir not in sr_cache:
             sr = -1.0
+            lvl = ""
             mp = run_dir / "metrics.json"
             if mp.exists():
                 try:
                     m = json.loads(mp.read_text(encoding="utf-8"))
                     sr = float(m.get("best_eval_sr", -1.0))
+                    lvl = str(m.get("level", ""))
                 except Exception:
                     pass
-            sr_cache[run_dir] = sr
-        sr = sr_cache[run_dir]
+            sr_cache[run_dir] = (sr, lvl)
+        sr, lvl = sr_cache[run_dir]
         sr_tag = f" ({sr * 100:.0f}%)" if sr >= 0.0 else ""
         out.append(
             {
@@ -87,6 +89,7 @@ def _list_checkpoints() -> list[dict[str, Any]]:
                 "label": f"{run_dir.name}/{p.name}{sr_tag}",
                 "run": run_dir.name,
                 "name": p.name,
+                "level": lvl,
                 "eval_sr": sr,
                 "_mtime": p.stat().st_mtime,
             }
@@ -106,10 +109,10 @@ def _find_latest_checkpoint(level_name: str | None = None) -> str | None:
         return None
     if level_name:
         for c in ckpts:
-            if c["run"].startswith(level_name) and c["name"] == "best.pt":
+            if (c.get("level") == level_name or c["run"].startswith(level_name)) and c["name"] == "best.pt":
                 return c["path"]
         for c in ckpts:
-            if c["run"].startswith(level_name):
+            if c.get("level") == level_name or c["run"].startswith(level_name):
                 return c["path"]
     for c in ckpts:
         if c["name"] == "best.pt":
